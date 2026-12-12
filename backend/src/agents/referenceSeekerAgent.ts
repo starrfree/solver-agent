@@ -14,8 +14,9 @@ import { REFERENCE_SEEKER_AGENT_PROMPT } from "./systemPrompts";
 import { referenceSeekerResultSchema } from "./toolSchemas";
 
 /**
- * Run the Reference Seeker sub-agent: an LLM loop equipped only with OpenAI's
- * hosted `web_search` tool. It is given something to look up on the live web
+ * Run the Reference Seeker sub-agent: an LLM loop equipped only with the
+ * provider's hosted web tools (`web_search`, plus `web_fetch` on Claude). It
+ * is given something to look up on the live web
  * and returns either the relevant content with its sources or an explicit
  * "not found" — it never invents references (see
  * {@link REFERENCE_SEEKER_AGENT_PROMPT}).

@@ -39,6 +39,7 @@ export type ReasoningRole =
   | "computation"
   | "cy_analyst"
   | "reference_seeker"
+  | "document_reader"
   | "proof_narrator"
   | "side_talk";
 
@@ -75,9 +76,10 @@ export interface CreateResponseOptions {
   /** Function tools the model can call this turn. */
   tools?: FunctionTool[];
   /**
-   * Enable OpenAI's hosted `web_search` tool for this turn so the model can
-   * query the live internet. Runs server-side and is appended alongside any
-   * function `tools`. OpenAI-only — ignored by the Claude back-end.
+   * Enable the provider's hosted web tools for this turn so the model can
+   * query the live internet. They run server-side and are appended alongside
+   * any function `tools`: OpenAI gets `web_search`; Claude gets `web_search`
+   * plus `web_fetch`. Ignored by the HuggingFace and Gemini back-ends.
    */
   webSearch?: boolean;
   /** Reasoning configuration. */

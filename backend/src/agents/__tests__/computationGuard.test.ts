@@ -70,9 +70,12 @@ function appendCall(args: unknown): ResponseFunctionToolCall {
 }
 
 describe("isAllowedWhilePending", () => {
-  test("only a 'result' append or an artifact read may run while pending", () => {
+  test("only a 'result' append or a read (of an artifact, of a document) may run while pending", () => {
     assert.equal(isAllowedWhilePending("ledger_append_entry", true), true);
     assert.equal(isAllowedWhilePending("fetch_artifact_file", false), true);
+    // Reading pages of an attached document, to compare with the result.
+    assert.equal(isAllowedWhilePending("read_document", false), true);
+    assert.equal(isAllowedWhilePending("view_document_page", false), true);
 
     for (const name of [
       "symbolic_compute",
@@ -82,6 +85,9 @@ describe("isAllowedWhilePending", () => {
       "verify_full_solution",
       "submit_final_answer",
       "ledger_supersede_entry",
+      // These start a sub-agent: they wait like the compute tools.
+      "consult_documents",
+      "seek_references",
     ]) {
       assert.equal(isAllowedWhilePending(name, false), false, `${name} blocked`);
     }
@@ -134,6 +140,22 @@ describe("seedPendingComputations", () => {
       entry("c1", "cy_analyst_computation", []),
       entry("r1", "result", ["c1"]),
     ];
+    assert.equal(seedPendingComputations(entries).size, 0);
+  });
+});
+
+describe("seedPendingComputations with document entries", () => {
+  test("a read after a computation does not count as its interpretation", () => {
+    const entries = [
+      entry("c1", "symbolic_computation"),
+      entry("r1", "document_read"),
+      entry("l1", "document_lookup"),
+    ];
+    assert.deepEqual([...seedPendingComputations(entries)], ["c1"]);
+  });
+
+  test("document entries are never pending themselves", () => {
+    const entries = [entry("r1", "document_read"), entry("l1", "document_lookup")];
     assert.equal(seedPendingComputations(entries).size, 0);
   });
 });
@@ -218,6 +240,30 @@ describe("seedFullSolutionVerified", () => {
       verificationEntry("s1", "step_verification", "accepted"),
     ];
     assert.equal(seedFullSolutionVerified(entries), true);
+  });
+
+  test("reading the attached documents after the full verification does not disarm it", () => {
+    const entries = [
+      entry("f1", "final_answer"),
+      verificationEntry("v1", "full_verification", "verified"),
+      entry("r1", "document_read"),
+      entry("l1", "document_lookup"),
+    ];
+    assert.equal(seedFullSolutionVerified(entries), true);
+    // ... while what is built on a read does.
+    assert.equal(seedFullSolutionVerified([...entries, entry("d1", "derivation", ["r1"])]), false);
+  });
+
+  test("a read does not make a rejected or missing verification count", () => {
+    assert.equal(
+      seedFullSolutionVerified([
+        entry("f1", "final_answer"),
+        verificationEntry("v1", "full_verification", "rejected"),
+        entry("r1", "document_read"),
+      ]),
+      false,
+    );
+    assert.equal(seedFullSolutionVerified([entry("f1", "final_answer"), entry("r1", "document_read")]), false);
   });
 
   test("false when the last full verification was rejected", () => {

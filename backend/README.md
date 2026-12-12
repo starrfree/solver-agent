@@ -110,7 +110,10 @@ Notes:
 ## Environment variables
 
 See [`.env.example`](./.env.example). Required: `MONGODB_URI`, `MONGODB_DB`,
-`OPENAI_API_KEY`. Everything else has sensible defaults.
+`OPENAI_API_KEY`. Files (attached documents, files produced by computations)
+are kept in the directory named by `FILE_STORAGE_DIR` (default `data/files`),
+never in MongoDB: see "File storage" in the root README. Everything else has
+sensible defaults.
 
 Sandbox / computation knobs worth noting:
 

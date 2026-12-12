@@ -96,22 +96,32 @@ function buildSolverInput(): ResponseInputItem[] {
 
 interface ClaudeHarness {
   bodies: any[];
+  /** Second argument of each call (signal, headers), `undefined` when none. */
+  requestOptions?: any[];
   restore: () => void;
 }
 
 /** Patch `anthropic.messages.stream` to capture each request body and return
- * the next scripted Anthropic Message from `script`. */
+ * the next scripted Anthropic Message from `script` (or throw a scripted error). */
 function installClaudeMock(script: any[]): ClaudeHarness {
   const bodies: any[] = [];
+  const requestOptions: any[] = [];
   const queue = [...script];
   const original = (anthropic.messages as any).stream;
-  (anthropic.messages as any).stream = (body: any) => {
+  (anthropic.messages as any).stream = (body: any, options?: any) => {
     bodies.push(body);
+    requestOptions.push(options);
     const msg = queue.shift();
-    return { finalMessage: async () => msg };
+    return {
+      finalMessage: async () => {
+        if (msg instanceof Error) throw msg;
+        return msg;
+      },
+    };
   };
   return {
     bodies,
+    requestOptions,
     restore: () => {
       (anthropic.messages as any).stream = original;
     },
@@ -567,6 +577,504 @@ describe("Claude client — request translation", () => {
       .map((b: any) => b.text);
     assert.ok(assistantTexts.includes("first answer"), "prior assistant turn replayed");
     h2.restore();
+  });
+
+  test("webSearch adds server-side web_search + web_fetch next to function tools", async () => {
+    h = installClaudeMock([
+      claudeMessage({ content: [{ type: "text", text: "ok" }] }),
+      claudeMessage({ content: [{ type: "text", text: "ok" }] }),
+    ]);
+    await claudeClient.createResponse({
+      model: "claude-sonnet-4-6",
+      input: "q",
+      tools: mainSolverTools,
+      webSearch: true,
+    });
+    await claudeClient.createResponse({ model: "claude-sonnet-4-6", input: "q", webSearch: false });
+
+    const tools = h.bodies[0].tools;
+    assert.equal(tools.length, mainSolverTools.length + 2);
+    assert.ok(tools.some((t: any) => t.name === "web_search" && /^web_search_\d{8}$/.test(t.type)));
+    assert.ok(tools.some((t: any) => t.name === "web_fetch" && /^web_fetch_\d{8}$/.test(t.type)));
+    assert.equal(h.bodies[1].tools, undefined, "no tools when webSearch is off and none given");
+  });
+
+  test("server-tool blocks → web_search_call items that replay verbatim when re-fed", async () => {
+    const searchCall = {
+      type: "server_tool_use",
+      id: "srvtoolu_1",
+      name: "web_search",
+      input: { query: "Calabi-Yau Hodge numbers quintic" },
+      caller: { type: "direct" },
+    };
+    const searchResult = {
+      type: "web_search_tool_result",
+      tool_use_id: "srvtoolu_1",
+      caller: { type: "direct" },
+      content: [
+        { type: "web_search_result", url: "https://arxiv.org/abs/x", title: "X", encrypted_content: "enc", page_age: null },
+      ],
+    };
+    const fetchCall = {
+      type: "server_tool_use",
+      id: "srvtoolu_2",
+      name: "web_fetch",
+      input: { url: "https://arxiv.org/abs/x" },
+      caller: { type: "direct" },
+    };
+    const fetchResult = {
+      type: "web_fetch_tool_result",
+      tool_use_id: "srvtoolu_2",
+      caller: { type: "direct" },
+      content: { type: "web_fetch_tool_result_error", error_code: "url_not_accessible" },
+    };
+    const thinking = { type: "thinking", thinking: "look it up", signature: "sig-1" };
+    const cited = {
+      type: "text",
+      text: "h11 = 1",
+      citations: [
+        { type: "web_search_result_location", url: "https://arxiv.org/abs/x", title: "X", cited_text: "h11=1", encrypted_index: "ei" },
+      ],
+    };
+
+    h = installClaudeMock([
+      claudeMessage({ id: "m1", content: [thinking, searchCall, searchResult, fetchCall, fetchResult, cited] }),
+      claudeMessage({ id: "m2", content: [{ type: "text", text: "ok" }] }),
+    ]);
+
+    const r1 = await claudeClient.createResponse({ model: "claude-sonnet-4-6", input: "q", webSearch: true });
+    const types = r1.output.map((o: any) => o.type);
+    assert.deepEqual(types, ["reasoning", "web_search_call", "message"]);
+    const call = r1.output[1] as any;
+    assert.equal(call.id, "srvtoolu_1");
+    assert.deepEqual(call.action, { type: "search", query: "Calabi-Yau Hodge numbers quintic" });
+    assert.equal(call.__claudeBlocks.length, 4);
+    assert.equal(llmClient.extractAssistantText(llmClient.findFinalMessage(r1)!), "h11 = 1");
+
+    // Re-feed the way side-talk / Reference Seeker do (manual state, no previous id).
+    const input: ResponseInputItem[] = [{ type: "message", role: "user", content: "q" } as ResponseInputItem];
+    for (const item of r1.output) input.push(item as ResponseInputItem);
+    input.push({ type: "message", role: "user", content: "follow-up" } as ResponseInputItem);
+    await claudeClient.createResponse({ model: "claude-sonnet-4-6", input, webSearch: true });
+
+    const replayed = h.bodies[1].messages;
+    assert.deepEqual(replayed.map((m: any) => m.role), ["user", "assistant", "user"]);
+    const assistantTypes = replayed[1].content.map((b: any) => b.type);
+    assert.deepEqual(assistantTypes, [
+      "thinking",
+      "server_tool_use",
+      "web_search_tool_result",
+      "server_tool_use",
+      "web_fetch_tool_result",
+      "text",
+    ]);
+    assert.equal(replayed[1].content[2].content[0].encrypted_content, "enc");
+  });
+
+  test("webSearch drops disable_parallel_tool_use (rejected with programmatic tool calling)", async () => {
+    h = installClaudeMock([
+      claudeMessage({ content: [{ type: "text", text: "ok" }] }),
+      claudeMessage({ content: [{ type: "text", text: "ok" }] }),
+    ]);
+    await claudeClient.createResponse({
+      model: "claude-sonnet-4-6",
+      input: "q",
+      tools: mainSolverTools,
+      webSearch: true,
+      parallelToolCalls: false,
+    });
+    await claudeClient.createResponse({
+      model: "claude-sonnet-4-6",
+      input: "q",
+      webSearch: true,
+      parallelToolCalls: false,
+      toolChoice: "required",
+    });
+    assert.equal(h.bodies[0].tool_choice, undefined);
+    assert.deepEqual(h.bodies[1].tool_choice, { type: "any" });
+  });
+
+  test("a trailing assistant turn is closed with a user nudge (models reject prefill)", async () => {
+    h = installClaudeMock([claudeMessage({ content: [{ type: "text", text: "ok" }] })]);
+    await claudeClient.createResponse({
+      model: "claude-sonnet-4-6",
+      input: [
+        { type: "message", role: "user", content: "q" } as ResponseInputItem,
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          id: "m0",
+          content: [{ type: "output_text", text: "partial", annotations: [] }],
+        } as ResponseInputItem,
+      ],
+    });
+    const msgs = h.bodies[0].messages;
+    assert.deepEqual(msgs.map((m: any) => m.role), ["user", "assistant", "user"]);
+    assert.deepEqual(msgs[2].content, [{ type: "text", text: "Continue." }]);
+  });
+
+  test("pause_turn: partial turn is resent and the continuation merged (content + usage)", async () => {
+    const searchCall = { type: "server_tool_use", id: "srvtoolu_p", name: "web_search", input: { query: "q" } };
+    const searchResult = { type: "web_search_tool_result", tool_use_id: "srvtoolu_p", content: [] };
+    h = installClaudeMock([
+      {
+        ...claudeMessage({
+          id: "paused",
+          content: [searchCall, searchResult],
+          usage: { input_tokens: 100, cache_read_input_tokens: 0, output_tokens: 10, server_tool_use: { web_search_requests: 1, web_fetch_requests: 0 } },
+        }),
+        stop_reason: "pause_turn",
+        container: { id: "cont_1", expires_at: "2026-10-16T12:00:00Z" },
+      },
+      claudeMessage({
+        id: "done",
+        content: [{ type: "text", text: "final" }],
+        usage: { input_tokens: 200, cache_read_input_tokens: 50, output_tokens: 20, server_tool_use: { web_search_requests: 2, web_fetch_requests: 1 } },
+      }),
+    ]);
+
+    const r = await claudeClient.createResponse({ model: "claude-sonnet-4-6", input: "q", webSearch: true });
+
+    assert.equal(h.bodies.length, 2);
+    const cont = h.bodies[1];
+    assert.equal(cont.container, "cont_1");
+    const [paused, nudge] = cont.messages.slice(-2);
+    assert.equal(paused.role, "assistant");
+    assert.deepEqual(paused.content, [searchCall, searchResult]);
+    assert.equal(nudge.role, "user", "request must end with a user turn");
+
+    assert.equal(r.id, "done");
+    assert.deepEqual(r.output.map((o: any) => o.type), ["web_search_call", "message"]);
+    assert.equal(r.output_text, "final");
+    // input folds cache reads back in: (100 + 0) + (200 + 50)
+    assert.equal(r.usage?.input_tokens, 350);
+    assert.equal(r.usage?.input_tokens_details.cached_tokens, 50);
+    assert.equal(r.usage?.output_tokens, 30);
+  });
+});
+
+// =========================================================================
+// CLAUDE CLIENT — HISTORY FIDELITY
+//
+// Claude Fable 5.2 refuses a request (400) in which a thinking block comes
+// back after anything other than what preceded it when it was produced. So
+// what a loop sends back has to be, block for block, what was sent and
+// received before.
+// =========================================================================
+
+describe("Claude client — history fidelity (thinking blocks stay valid)", () => {
+  let h: ClaudeHarness;
+  afterEach(() => h?.restore());
+
+  const user = (content: string) => ({ type: "message", role: "user", content }) as ResponseInputItem;
+  const NUDGE = { role: "user", content: [{ type: "text", text: "Continue." }] };
+  const roles = (body: any) => body.messages.map((m: any) => m.role);
+  /** The request starts with exactly the messages of the one before. */
+  const assertExtends = (now: any, before: any, label: string) => {
+    assert.equal(now.system, before.system, `${label}: same system prompt`);
+    assert.deepEqual(now.tools, before.tools, `${label}: same tools`);
+    assert.deepEqual(
+      now.messages.slice(0, before.messages.length),
+      before.messages,
+      `${label}: the messages already sent are unchanged`,
+    );
+  };
+
+  const searchCall = (id: string) => ({
+    type: "server_tool_use",
+    id,
+    name: "web_search",
+    input: { query: `query ${id}` },
+    caller: { type: "direct" },
+  });
+  const searchResult = (id: string) => ({
+    type: "web_search_tool_result",
+    tool_use_id: id,
+    caller: { type: "direct" },
+    content: [{ type: "web_search_result", url: "https://arxiv.org/abs/x", title: "X", encrypted_content: `enc-${id}`, page_age: null }],
+  });
+  const cited = (text: string) => ({
+    type: "text",
+    text,
+    citations: [
+      { type: "web_search_result_location", url: "https://arxiv.org/abs/x", title: "X", cited_text: text, encrypted_index: "ei" },
+    ],
+  });
+  const thinking = (n: number) => ({ type: "thinking", thinking: `thought ${n}`, signature: `sig-${n}` });
+
+  test("a turn is sent back exactly as it was received: order of the blocks, citations, tool call", async () => {
+    // Text before the search, a second thinking block after cited text, then a
+    // function call: none of this survives a translation item by item.
+    const turn = [
+      thinking(1),
+      { type: "text", text: "Let me look this up. " },
+      searchCall("srv_1"),
+      searchResult("srv_1"),
+      cited("h11 = 1"),
+      thinking(2),
+      { type: "tool_use", id: "tu_1", name: "ledger_append_entry", input: { type: "result", n: 1 }, caller: { type: "direct" } },
+    ];
+    h = installClaudeMock([
+      claudeMessage({ id: "m1", content: turn }),
+      claudeMessage({ id: "m2", content: [{ type: "text", text: "ok" }] }),
+    ]);
+
+    const input: ResponseInputItem[] = [user("q")];
+    const r1 = await claudeClient.createResponse({ model: "claude-fable-5-2", input, tools: mainSolverTools, webSearch: true });
+
+    // What the caller is given is unchanged: one item per block or run of
+    // server-tool blocks, and all the text in one message placed last.
+    assert.deepEqual(
+      r1.output.map((o: any) => o.type),
+      ["reasoning", "web_search_call", "reasoning", "function_call", "message"],
+    );
+    assert.equal(llmClient.extractAssistantText(llmClient.findFinalMessage(r1)!), "Let me look this up. h11 = 1");
+
+    for (const item of r1.output) input.push(item as ResponseInputItem);
+    input.push({ type: "function_call_output", call_id: "tu_1", output: '{"ok":true}' } as ResponseInputItem);
+    await claudeClient.createResponse({ model: "claude-fable-5-2", input, tools: mainSolverTools, webSearch: true });
+
+    const sent = h.bodies[1].messages;
+    assert.deepEqual(roles(h.bodies[1]), ["user", "assistant", "user"]);
+    assert.deepEqual(sent[1].content, turn);
+    assert.deepEqual(sent[2].content, [{ type: "tool_result", tool_use_id: "tu_1", content: '{"ok":true}' }]);
+    assertExtends(h.bodies[1], h.bodies[0], "second call");
+  });
+
+  test("the whole turn comes back whichever of its items the loop keeps", async () => {
+    const turn = [thinking(1), searchCall("srv_1"), searchResult("srv_1"), cited("h11 = 1")];
+    for (const keep of [["message"], ["reasoning", "message"], ["web_search_call"]]) {
+      h?.restore();
+      h = installClaudeMock([
+        claudeMessage({ content: turn }),
+        claudeMessage({ content: [{ type: "text", text: "ok" }] }),
+      ]);
+      const input: ResponseInputItem[] = [user("q")];
+      const r1 = await claudeClient.createResponse({ model: "claude-fable-5-2", input, webSearch: true });
+      for (const item of r1.output) {
+        if (keep.includes(item.type)) input.push(item as ResponseInputItem);
+      }
+      input.push(user("and h21?"));
+      await claudeClient.createResponse({ model: "claude-fable-5-2", input, webSearch: true });
+
+      assert.deepEqual(roles(h.bodies[1]), ["user", "assistant", "user"], `keeping ${keep}`);
+      assert.deepEqual(h.bodies[1].messages[1].content, turn, `keeping ${keep}`);
+    }
+  });
+
+  test("two responses with the same message id are both sent back", async () => {
+    const first = [thinking(1), { type: "text", text: "one" }];
+    const second = [thinking(2), { type: "text", text: "two" }];
+    h = installClaudeMock([
+      claudeMessage({ id: "same", content: first }),
+      claudeMessage({ id: "same", content: second }),
+      claudeMessage({ id: "same", content: [{ type: "text", text: "three" }] }),
+    ]);
+    const input: ResponseInputItem[] = [user("q1")];
+    for (const next of ["q2", "q3"]) {
+      const r = await claudeClient.createResponse({ model: "claude-fable-5-2", input });
+      for (const item of r.output) input.push(item as ResponseInputItem);
+      input.push(user(next));
+    }
+    await claudeClient.createResponse({ model: "claude-fable-5-2", input });
+
+    const sent = h.bodies[2].messages;
+    assert.deepEqual(roles(h.bodies[2]), ["user", "assistant", "user", "assistant", "user"]);
+    assert.deepEqual(sent[1].content, first);
+    assert.deepEqual(sent[3].content, second);
+  });
+
+  test("the user nudge that closes a trailing assistant turn stays where it was sent", async () => {
+    // A resumed conversation whose last message is the solver's own: the first
+    // call is made with the nudge, and the thinking it returns comes after it.
+    h = installClaudeMock([
+      claudeMessage({
+        id: "n1",
+        content: [thinking(1), { type: "tool_use", id: "tu_1", name: "ledger_append_entry", input: { type: "derivation" } }],
+      }),
+      claudeMessage({ id: "n2", content: [thinking(2), { type: "text", text: "x = 1, 2, 3." }] }),
+    ]);
+    await claudeClient.runManualAgentLoop({
+      model: "claude-fable-5-2",
+      instructions: MAIN_SOLVER_PROMPT,
+      input: [
+        ...buildSolverInput(),
+        { type: "message", role: "assistant", content: "I had found the rational roots." } as ResponseInputItem,
+      ],
+      tools: mainSolverTools,
+      maxTurns: 3,
+      handlers: { onToolCall: async () => '{"ok":true}' },
+    });
+
+    assert.deepEqual(roles(h.bodies[0]), ["user", "assistant", "user"]);
+    assert.deepEqual(h.bodies[0].messages[2], NUDGE);
+    assert.deepEqual(roles(h.bodies[1]), ["user", "assistant", "user", "assistant", "user"]);
+    assert.deepEqual(h.bodies[1].messages[2], NUDGE);
+    assertExtends(h.bodies[1], h.bodies[0], "second call");
+  });
+
+  test("so does the nudge between two responses that follow each other", async () => {
+    // A loop that calls again after a response without a final message (the
+    // Reference Seeker does) sends nothing of its own between the two.
+    h = installClaudeMock([
+      claudeMessage({ id: "s1", content: [thinking(1), searchCall("srv_1"), searchResult("srv_1")] }),
+      claudeMessage({ id: "s2", content: [thinking(2), cited("found")] }),
+      claudeMessage({ id: "s3", content: [{ type: "text", text: "ok" }] }),
+    ]);
+    const input: ResponseInputItem[] = [user("q")];
+    for (let call = 0; call < 2; call += 1) {
+      const r = await claudeClient.createResponse({ model: "claude-fable-5-2", input, webSearch: true });
+      for (const item of r.output) input.push(item as ResponseInputItem);
+    }
+    input.push(user("thanks"));
+    await claudeClient.createResponse({ model: "claude-fable-5-2", input, webSearch: true });
+
+    assert.deepEqual(roles(h.bodies[1]), ["user", "assistant", "user"]);
+    assert.deepEqual(h.bodies[1].messages[2], NUDGE);
+    assert.deepEqual(roles(h.bodies[2]), ["user", "assistant", "user", "assistant", "user"]);
+    assertExtends(h.bodies[2], h.bodies[1], "third call");
+    assertExtends(h.bodies[1], h.bodies[0], "second call");
+  });
+
+  test("a turn that ends on a tool call left without result is closed by the synthesized result, not by a nudge", async () => {
+    h = installClaudeMock([
+      claudeMessage({ id: "o1", content: [thinking(1), { type: "tool_use", id: "tu_lost", name: "ledger_append_entry", input: {} }] }),
+      claudeMessage({ id: "o2", content: [thinking(2), { type: "text", text: "done" }] }),
+      claudeMessage({ id: "o3", content: [{ type: "text", text: "ok" }] }),
+    ]);
+    const input: ResponseInputItem[] = [user("q")];
+    for (let call = 0; call < 2; call += 1) {
+      const r = await claudeClient.createResponse({ model: "claude-fable-5-2", input, tools: mainSolverTools });
+      for (const item of r.output) input.push(item as ResponseInputItem);
+    }
+    input.push(user("thanks"));
+    await claudeClient.createResponse({ model: "claude-fable-5-2", input, tools: mainSolverTools });
+
+    assert.deepEqual(roles(h.bodies[1]), ["user", "assistant", "user"]);
+    assert.equal(h.bodies[1].messages[2].content[0].type, "tool_result");
+    assertExtends(h.bodies[2], h.bodies[1], "third call");
+  });
+
+  test("a paused turn is sent back in the parts it was produced in, with the nudges between them", async () => {
+    const part1 = [thinking(1), searchCall("srv_1"), searchResult("srv_1")];
+    const part2 = [thinking(2), searchCall("srv_2"), searchResult("srv_2")];
+    const part3 = [thinking(3), cited("final")];
+    const script = () => [
+      { ...claudeMessage({ id: "p1", content: part1 }), stop_reason: "pause_turn" },
+      { ...claudeMessage({ id: "p2", content: part2 }), stop_reason: "pause_turn" },
+      claudeMessage({ id: "p3", content: part3 }),
+      claudeMessage({ id: "p4", content: [{ type: "text", text: "ok" }] }),
+    ];
+    const history = [
+      { role: "user", content: [{ type: "text", text: "q" }] },
+      { role: "assistant", content: part1 },
+      NUDGE,
+      { role: "assistant", content: part2 },
+      NUDGE,
+      { role: "assistant", content: part3 },
+      { role: "user", content: [{ type: "text", text: "next" }] },
+    ];
+
+    h = installClaudeMock(script());
+    const input: ResponseInputItem[] = [user("q")];
+    const r = await claudeClient.createResponse({ model: "claude-fable-5-2", input, webSearch: true });
+
+    // The two continuations: each is the request before it, plus what came
+    // back and a nudge. (The second used to resend the first two parts as one
+    // message, without the nudge that was between them.)
+    assert.deepEqual(h.bodies[1].messages, history.slice(0, 3));
+    assert.deepEqual(h.bodies[2].messages, history.slice(0, 5));
+
+    // The caller still gets one response with the contents put together.
+    assert.equal(r.id, "p3");
+    assert.deepEqual(
+      r.output.map((o: any) => o.type),
+      ["reasoning", "web_search_call", "reasoning", "web_search_call", "reasoning", "message"],
+    );
+    assert.equal(r.output_text, "final");
+
+    for (const item of r.output) input.push(item as ResponseInputItem);
+    input.push(user("next"));
+    await claudeClient.createResponse({ model: "claude-fable-5-2", input, webSearch: true });
+    assert.deepEqual(h.bodies[3].messages, history);
+
+    // Same history when the exchange is continued by response id.
+    h.restore();
+    h = installClaudeMock(script());
+    const chained = await claudeClient.createResponse({ model: "claude-fable-5-2", input: "q", webSearch: true });
+    await claudeClient.createResponse({
+      model: "claude-fable-5-2",
+      input: "next",
+      previousResponseId: chained.id,
+      webSearch: true,
+    });
+    assert.deepEqual(h.bodies[3].messages, history);
+  });
+
+  // --- Safety net ---------------------------------------------------------
+
+  const prefixMismatch = () =>
+    Object.assign(
+      new Error(
+        '400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. ' +
+          "The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \\\"drop_block\\\".\"}}",
+      ),
+      { status: 400 },
+    );
+  const DROP = { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } };
+
+  test("a request refused for a thinking block bound to another history is sent again asking to leave such blocks out", async () => {
+    h = installClaudeMock([
+      claudeMessage({ id: "d1", content: [thinking(1), { type: "tool_use", id: "tu_1", name: "ledger_append_entry", input: {} }] }),
+      prefixMismatch(),
+      {
+        ...claudeMessage({ id: "d2", content: [{ type: "text", text: "went on" }] }),
+        input_transformations: [{ type: "thinking_dropped", path: "messages.1.content.0", reason: "prefix_binding_mismatch" }],
+      },
+      claudeMessage({ id: "d3", content: [{ type: "text", text: "and on" }] }),
+      claudeMessage({ id: "d4", content: [{ type: "text", text: "other loop" }] }),
+    ]);
+    const options = { model: "claude-fable-5-2", tools: mainSolverTools } as const;
+    const input: ResponseInputItem[] = [user("q")];
+    const r1 = await claudeClient.createResponse({ ...options, input });
+    for (const item of r1.output) input.push(item as ResponseInputItem);
+    input.push({ type: "function_call_output", call_id: "tu_1", output: "{}" } as ResponseInputItem);
+
+    const r2 = await claudeClient.createResponse({ ...options, input });
+    assert.equal(r2.output_text, "went on");
+    assert.equal(h.bodies.length, 3, "one refused attempt, one retry");
+    assert.deepEqual(h.bodies[1].thinking, { type: "adaptive" });
+    assert.equal(h.requestOptions![1], undefined);
+    assert.deepEqual(h.bodies[2].thinking, DROP);
+    assert.deepEqual(h.requestOptions![2], { headers: { "anthropic-beta": "thinking-binding-controls-2026-08-01" } });
+    assert.deepEqual({ ...h.bodies[2], thinking: h.bodies[1].thinking }, h.bodies[1], "nothing else differs");
+
+    // The blocks stay in the history of this loop: its later calls ask at once.
+    for (const item of r2.output) input.push(item as ResponseInputItem);
+    input.push(user("more"));
+    const r3 = await claudeClient.createResponse({ ...options, input });
+    assert.equal(r3.output_text, "and on");
+    assert.equal(h.bodies.length, 4, "no refused attempt this time");
+    assert.deepEqual(h.bodies[3].thinking, DROP);
+
+    // Another loop is asked nothing of the kind.
+    await claudeClient.createResponse({ ...options, input: [user("another question")] });
+    assert.deepEqual(h.bodies[4].thinking, { type: "adaptive" });
+    assert.equal(h.requestOptions![4], undefined);
+  });
+
+  test("any other refusal is not retried, and a retry that is refused too fails the call", async () => {
+    const other = Object.assign(new Error('400 {"type":"error","error":{"message":"max_tokens: too large"}}'), { status: 400 });
+    h = installClaudeMock([other]);
+    await assert.rejects(claudeClient.createResponse({ model: "claude-fable-5-2", input: "q" }), /max_tokens/);
+    assert.equal(h.bodies.length, 1);
+    h.restore();
+
+    const headerLost = Object.assign(new Error("400 block_binding: Extra inputs are not permitted"), { status: 400 });
+    h = installClaudeMock([prefixMismatch(), headerLost]);
+    await assert.rejects(claudeClient.createResponse({ model: "claude-fable-5-2", input: "q" }), /Extra inputs/);
+    assert.equal(h.bodies.length, 2);
   });
 });
 

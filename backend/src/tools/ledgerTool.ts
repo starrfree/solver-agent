@@ -47,6 +47,15 @@ export const ledgerAppendEntryHandler: ToolHandler = async (ctx, call) => {
         "problem_followup entries are appended automatically by the platform when the user posts a follow-up message — do not create them yourself.",
     });
   }
+  if (args.type === "document_read" || args.type === "document_lookup") {
+    // These entries are the record of what a model was given from the
+    // attached documents. Only the tools that give it may write them.
+    return JSON.stringify({
+      ok: false,
+      error:
+        "document_read and document_lookup entries are added automatically by read_document, view_document_page and consult_documents — do not create them yourself.",
+    });
+  }
   if (args.type === "result" && (!args.dependsOn || args.dependsOn.length === 0)) {
     return JSON.stringify({
       ok: false,

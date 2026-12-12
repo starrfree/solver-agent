@@ -9,6 +9,7 @@ import {
   Ledger,
   LedgerEntry,
   SideTalkMessage,
+  StoredDocument,
   UsageRecord,
 } from "./types";
 
@@ -59,6 +60,8 @@ export const collections = {
     getDb().collection<GeneratedFile>("generatedFiles"),
   usageRecords: (): Collection<UsageRecord> =>
     getDb().collection<UsageRecord>("usageRecords"),
+  documents: (): Collection<StoredDocument> =>
+    getDb().collection<StoredDocument>("documents"),
 };
 
 async function ensureIndexes(database: Db): Promise<void> {
@@ -99,5 +102,9 @@ async function ensureIndexes(database: Db): Promise<void> {
     database
       .collection<UsageRecord>("usageRecords")
       .createIndex({ conversationId: 1, role: 1, model: 1 }),
+    database
+      .collection<StoredDocument>("documents")
+      .createIndex({ conversationId: 1, createdAt: 1 }),
+    database.collection<StoredDocument>("documents").createIndex({ sha256: 1 }),
   ]);
 }

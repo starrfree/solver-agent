@@ -10,20 +10,41 @@ import {
   input,
   output,
   signal,
+  untracked,
+  viewChild,
 } from "@angular/core";
 import { FormsModule } from "@angular/forms";
 
 import { ReasoningSpeed } from "../../core/api/dto";
 import { DraftStoreService } from "../../core/state/draft-store.service";
+import { AttachmentPickerComponent } from "../../shared/attachment-picker.component";
 import { IconComponent } from "../../shared/icon.component";
+
+/** What the composer sends: the text, and the uploads attached to it. */
+export interface ComposerMessage {
+  content: string;
+  documentIds: string[];
+}
 
 @Component({
   selector: "sa-composer",
   standalone: true,
-  imports: [FormsModule, IconComponent],
+  imports: [FormsModule, IconComponent, AttachmentPickerComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `<form class="composer" (submit)="$event.preventDefault(); onSubmit()">
-    <div class="wrap" [class.disabled]="archived()">
+    <div
+      class="wrap"
+      [class.disabled]="archived()"
+      [class.drag-over]="dragOver()"
+      (dragover)="onDragOver($event)"
+      (dragleave)="onDragLeave($event)"
+      (drop)="onDrop($event)"
+    >
+      <sa-attachment-picker
+        layout="chips"
+        [disabled]="archived()"
+      />
+      <div class="row">
       <textarea
         #textarea
         rows="1"
@@ -36,6 +57,16 @@ import { IconComponent } from "../../shared/icon.component";
         (keydown)="onKeyDown($event)"
       ></textarea>
       <div class="actions">
+        <button
+          type="button"
+          class="attach-btn"
+          [disabled]="archived()"
+          (click)="picker().open()"
+          title="Attach documents (or drop files here)"
+          aria-label="Attach documents"
+        >
+          <sa-icon name="paperclip" [size]="14" [strokeWidth]="2" />
+        </button>
         <div class="tools">
           <button
             type="button"
@@ -149,6 +180,7 @@ import { IconComponent } from "../../shared/icon.component";
           }
         </button>
       </div>
+      </div>
     </div>
   </form>`,
   styleUrls: ["./composer.component.scss"],
@@ -169,7 +201,7 @@ export class ComposerComponent {
    * localStorage. When null, drafts are not persisted.
    */
   readonly draftKey = input<string | null>(null);
-  readonly send = output<string>();
+  readonly send = output<ComposerMessage>();
   readonly pauseRequested = output<void>();
   readonly resumeRequested = output<void>();
   readonly reasoningSpeedChange = output<ReasoningSpeed>();
@@ -185,6 +217,8 @@ export class ComposerComponent {
   readonly text = signal("");
   readonly sending = signal(false);
   readonly toolsOpen = signal(false);
+  readonly dragOver = signal(false);
+  protected readonly picker = viewChild.required(AttachmentPickerComponent);
 
   private readonly storageKey = computed(() => {
     const key = this.draftKey();
@@ -197,6 +231,14 @@ export class ComposerComponent {
       const key = this.storageKey();
       this.text.set(key ? this.drafts.load(key) : "");
       queueMicrotask(() => this.autoGrow());
+    });
+    // Files picked for one conversation do not follow the user to another.
+    let pickerKey: string | null | undefined;
+    effect(() => {
+      const key = this.storageKey();
+      const picker = this.picker();
+      if (pickerKey !== undefined && pickerKey !== key) untracked(() => picker.discard());
+      pickerKey = key;
     });
   }
 
@@ -226,6 +268,8 @@ export class ComposerComponent {
   });
 
   readonly sendTitle = computed(() => {
+    if (this.picker().busy()) return "Wait for the documents to finish uploading";
+    if (this.picker().hasFailed()) return "Remove the documents that were refused first";
     if (this.running()) return "Pause and send follow-up";
     if (this.paused()) return "Send follow-up and resume";
     return "Send";
@@ -234,7 +278,7 @@ export class ComposerComponent {
   readonly sendAriaLabel = computed(() => this.sendTitle());
 
   canSend(): boolean {
-    return !this.archived() && this.text().trim().length > 0;
+    return !this.archived() && this.text().trim().length > 0 && !this.picker().blocking();
   }
 
   onTextChange(value: string): void {
@@ -259,7 +303,10 @@ export class ComposerComponent {
   onSubmit(): void {
     if (!this.canSend()) return;
     const value = this.text().trim();
-    this.send.emit(value);
+    const documentIds = this.picker().documentIds();
+    // The uploads now go with the message: they must not be withdrawn.
+    this.picker().markSent();
+    this.send.emit({ content: value, documentIds });
     this.text.set("");
     const key = this.storageKey();
     if (key) this.drafts.clear(key);
@@ -278,6 +325,25 @@ export class ComposerComponent {
   onResumeClick(): void {
     if (this.archived()) return;
     this.resumeRequested.emit();
+  }
+
+  onDragOver(event: DragEvent): void {
+    if (this.archived() || !carriesFiles(event)) return;
+    event.preventDefault();
+    this.dragOver.set(true);
+  }
+
+  onDragLeave(event: DragEvent): void {
+    const wrap = event.currentTarget as HTMLElement;
+    if (!wrap.contains(event.relatedTarget as Node | null)) this.dragOver.set(false);
+  }
+
+  onDrop(event: DragEvent): void {
+    if (!carriesFiles(event)) return;
+    event.preventDefault();
+    this.dragOver.set(false);
+    if (this.archived()) return;
+    this.picker().addFiles(event.dataTransfer?.files);
   }
 
   toggleSpeed(): void {
@@ -312,4 +378,8 @@ export class ComposerComponent {
   onEscape(): void {
     if (this.toolsOpen()) this.toolsOpen.set(false);
   }
+}
+
+function carriesFiles(event: DragEvent): boolean {
+  return Array.from(event.dataTransfer?.types ?? []).includes("Files");
 }

@@ -36,6 +36,11 @@ const META: Record<AgentTool, { label: string; caption: string; modifier: string
     caption: "Searching",
     modifier: "reference",
   },
+  document_reader: {
+    label: "Documents",
+    caption: "Reading",
+    modifier: "document",
+  },
   step_verification: {
     label: "Step verifier",
     caption: "Reviewing",
@@ -94,6 +99,13 @@ const META: Record<AgentTool, { label: string; caption: string; modifier: string
                     <span class="globe"></span>
                     <span class="meridian"></span>
                     <span class="sat"></span>
+                  }
+                  @case ("document") {
+                    <span class="sheet"></span>
+                    <span class="text-line"></span>
+                    <span class="text-line"></span>
+                    <span class="text-line"></span>
+                    <span class="reading"></span>
                   }
                   @case ("step") {
                     <span class="check"></span>

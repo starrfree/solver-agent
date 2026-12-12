@@ -14,16 +14,28 @@
 import type { LedgerEntryStatus, LedgerEntryType } from "../db/types";
 import { katexCssInline } from "./htmlAssets";
 import {
+  describeDocumentAccess,
+  DOCUMENT_KIND_LABELS,
+  documentCoverageSummary,
   formatDate,
   formatDuration,
+  QUOTE_CHECK_LABELS,
   ROLE_LABELS,
   STATUS_LABELS,
   TOOL_LABELS,
   TYPE_LABELS,
+  wasConverted,
 } from "./labels";
 import { escapeHtml, highlightCode, markdownToHtml } from "./markdownToHtml";
 import { STATUS_COLOR_HEX, TYPE_COLOR_HEX } from "./palette";
-import type { ExportDocument, ExportEntry, ExportFile, ExportMessage } from "./types";
+import type {
+  ExportAttachedDocument,
+  ExportDocument,
+  ExportDocumentRef,
+  ExportEntry,
+  ExportFile,
+  ExportMessage,
+} from "./types";
 
 const TYPE_VAR: Record<LedgerEntryType, string> = {
   assumption: "--type-assumption",
@@ -33,6 +45,8 @@ const TYPE_VAR: Record<LedgerEntryType, string> = {
   numerical_computation: "--type-numerical",
   cy_analyst_computation: "--type-cy-analyst",
   reference_lookup: "--type-reference-seeker",
+  document_read: "--type-document-read",
+  document_lookup: "--type-document-reader",
   verification: "--type-verification",
   correction: "--type-correction",
   final_answer: "--type-final",
@@ -48,6 +62,8 @@ const TYPE_DARK_HEX: Record<LedgerEntryType, string> = {
   numerical_computation: "#3ec78a",
   cy_analyst_computation: "#22d3ee",
   reference_lookup: "#9ba3b4",
+  document_read: "#b7c95a",
+  document_lookup: "#d9a679",
   verification: "#e3b341",
   correction: "#ef5b6c",
   final_answer: "#f6c177",
@@ -205,6 +221,27 @@ button { font: inherit; cursor: pointer; }
 .chip-link { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); font-family: "JetBrains Mono", ui-monospace, Menlo, monospace; font-size: 11px; color: var(--text-muted); text-decoration: none; }
 .chip-link:hover { background: var(--surface-hover); color: var(--text); border-color: var(--border-strong); }
 .chip-link.missing { opacity: 0.6; cursor: default; }
+.chip-link.doc { font-family: inherit; font-size: 12px; }
+.documents { margin-top: 24px; display: flex; flex-direction: column; gap: 10px; }
+.documents h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.documents .lead { margin: 0; font-size: 12.5px; color: var(--text-muted); line-height: 1.55; }
+.doc-card { background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--type-document-read); border-radius: 8px; padding: 12px 16px; display: flex; flex-direction: column; gap: 6px; }
+.doc-card:target, .doc-card.flash { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.doc-card .doc-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; }
+.doc-card .doc-name { font-size: 14px; font-weight: 600; color: var(--text); }
+.doc-card .doc-facts { font-size: 12px; color: var(--text-muted); }
+.doc-card .doc-hash { font-size: 11.5px; color: var(--text-subtle); word-break: break-all; }
+.doc-card .doc-coverage { font-size: 12.5px; color: var(--text); line-height: 1.5; }
+.doc-card .doc-files { display: flex; flex-wrap: wrap; gap: 6px; }
+.doc-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.doc-list > li { font-size: 12.5px; padding: 7px 10px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); color: var(--text-muted); display: flex; flex-direction: column; gap: 6px; }
+.doc-list .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.doc-list .what { color: var(--text); }
+.doc-list .hash { margin-left: auto; font-size: 11px; color: var(--text-subtle); }
+.doc-list details > summary { cursor: pointer; font-size: 11.5px; color: var(--text-subtle); }
+.doc-list img { display: block; max-width: 100%; height: auto; margin-top: 6px; border: 1px solid var(--border); border-radius: 6px; background: #fff; }
+.finding blockquote { margin: 0; padding: 2px 0 2px 12px; border-left: 2px solid var(--border-strong); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.finding .comment { color: var(--text-muted); }
 .verdict { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: var(--text-muted); }
 .verdict .pill { text-transform: capitalize; }
 .status-note { font-size: 12.5px; padding: 8px 12px; border-radius: 6px; border-left: 3px solid var(--danger); background: var(--danger-soft); color: var(--text); }
@@ -382,14 +419,137 @@ interface RenderContext {
   md: (text: string) => string;
   known: Set<string>;
   indexOf: Map<string, number>;
+  /** Ids of the attached documents, each of which has a card to link to. */
+  documents: Set<string>;
+}
+
+/** A chip naming an attached document, linked to its card in the Documents section. */
+function documentLink(ref: ExportDocumentRef, ctx: RenderContext): string {
+  if (!ctx.documents.has(ref.id)) {
+    return `<span class="chip-link doc missing" title="${escapeHtml(ref.id)}">${escapeHtml(ref.name)}</span>`;
+  }
+  return `<a class="chip-link doc" href="#${escapeHtml(ref.id)}" title="${escapeHtml(ref.id)}">${escapeHtml(ref.name)}</a>`;
+}
+
+function shortHash(sha256: string): string {
+  return `<span class="hash mono" title="SHA-256 of exactly what was given: ${escapeHtml(sha256)}">sha256 ${escapeHtml(sha256.slice(0, 12))}…</span>`;
+}
+
+/** The sections of a step that say what its agent was given from the documents. */
+function renderDocumentSections(entry: ExportEntry, ctx: RenderContext): string[] {
+  const out: string[] = [];
+  if (entry.attachedDocuments && entry.attachedDocuments.length > 0) {
+    out.push(
+      section(
+        "Documents attached",
+        `<div class="chips-row">${entry.attachedDocuments.map((d) => documentLink(d, ctx)).join("")}</div>`,
+      ),
+    );
+  }
+  if (entry.documentReadUnfinished) {
+    out.push(
+      `<div class="status-note pending"><strong>Unfinished work.</strong> The work these pages were read for did not complete (it was paused, or it failed). They are recorded because a model was given them.</div>`,
+    );
+  }
+  if (entry.documentPurpose) out.push(section("Purpose", plain(entry.documentPurpose)));
+
+  if (entry.documentFindings) {
+    if (entry.documentFindings.length === 0) {
+      out.push(
+        section(
+          "Passages reported",
+          `<p class="empty">${entry.documentFound === false ? "The Document Reader reported that the documents do not contain what was asked for." : "No passage was reported."}</p>`,
+        ),
+      );
+    } else {
+      const items = entry.documentFindings
+        .map((f) => {
+          const check = QUOTE_CHECK_LABELS[f.quoteCheck] ?? "Not checked";
+          return `<li class="finding"><div class="row">${documentLink({ id: f.documentId, name: f.documentName }, ctx)}<span class="what">p. ${f.page}</span>${pill(f.verified ? "accepted" : "pending", check)}</div>${
+            f.quote ? `<blockquote>${escapeHtml(f.quote)}</blockquote>` : ""
+          }${f.comment ? `<div class="comment markdown-body">${ctx.md(f.comment)}</div>` : ""}</li>`;
+        })
+        .join("");
+      out.push(
+        section(
+          "Passages reported",
+          `<p class="plain" style="margin-bottom:6px">Each quote was looked for by the server, not by a model, in the stored text of the page cited.</p><ul class="doc-list">${items}</ul>`,
+        ),
+      );
+    }
+  }
+
+  if (entry.documentAccesses && entry.documentAccesses.length > 0) {
+    const items = entry.documentAccesses
+      .map((a) => {
+        const image = a.imagePath
+          ? `<details><summary>The image that was given (${escapeHtml(a.imagePath)})</summary><a href="${escapeHtml(a.imagePath)}" target="_blank" rel="noopener"><img src="${escapeHtml(a.imagePath)}" alt="Page ${a.fromPage ?? ""} of ${escapeHtml(a.documentName)}" loading="lazy"></a></details>`
+          : "";
+        return `<li><div class="row">${documentLink({ id: a.documentId, name: a.documentName }, ctx)}<span class="what">${escapeHtml(describeDocumentAccess(a))}</span><span class="chip">${escapeHtml(TOOL_LABELS[a.agent])}</span>${shortHash(a.contentSha256)}</div>${image}</li>`;
+      })
+      .join("");
+    out.push(section("Given from the documents", `<ul class="doc-list">${items}</ul>`));
+  }
+
+  if (entry.inputDocuments && entry.inputDocuments.length > 0) {
+    const items = entry.inputDocuments
+      .map(
+        (d) =>
+          `<li><div class="row">${documentLink({ id: d.documentId, name: d.documentName }, ctx)}<span class="what">as <span class="mono">${escapeHtml(d.fileName)}</span></span><span>${formatBytes(d.size)}</span><span class="hash mono" title="SHA-256 of the file: ${escapeHtml(d.sha256)}">sha256 ${escapeHtml(d.sha256.slice(0, 12))}…</span></div></li>`,
+      )
+      .join("");
+    out.push(
+      section(
+        "Files given to the code",
+        `<p class="plain" style="margin-bottom:6px">Placed in the sandbox, read-only. The model saw of them only what the code printed.</p><ul class="doc-list">${items}</ul>`,
+      ),
+    );
+  }
+  return out;
+}
+
+function renderDocumentCard(d: ExportAttachedDocument, ctx: RenderContext): string {
+  const facts = [
+    DOCUMENT_KIND_LABELS[d.kind],
+    formatBytes(d.size),
+    d.kind === "pdf" || d.kind === "text" ? `${d.pageCount} page${d.pageCount === 1 ? "" : "s"}` : "",
+    d.kind === "pdf" && !d.hasTextLayer ? "no text layer (pages can only be viewed)" : "",
+    `attached ${formatDate(d.attachedAt)}`,
+  ].filter(Boolean);
+  const origin = d.attachedEntryId
+    ? `with the follow-up ${entryLink(d.attachedEntryId, ctx)}`
+    : "with the problem statement";
+  const files: string[] = [];
+  if (d.originalPath) files.push(`<a class="chip" href="${escapeHtml(d.originalPath)}" download>original file</a>`);
+  if (d.pagesPath) files.push(`<a class="chip" href="${escapeHtml(d.pagesPath)}">text of the pages</a>`);
+  for (const image of d.pageImages) {
+    files.push(`<a class="chip" href="${escapeHtml(image.path)}">image of p. ${image.page}</a>`);
+  }
+  return `<article class="doc-card" id="${escapeHtml(d.id)}">
+  <div class="doc-head"><span class="doc-name">${escapeHtml(d.name)}</span><span class="doc-facts">${escapeHtml(facts.join(" · "))} ${origin}</span></div>
+  <div class="doc-hash">id <span class="mono">${escapeHtml(d.id)}</span> · SHA-256 <span class="mono">${escapeHtml(d.sha256)}</span>${wasConverted(d) ? ` · converted by <span class="mono">${escapeHtml(d.extractor)}</span>` : ""}</div>
+  <div class="doc-coverage">${escapeHtml(documentCoverageSummary(d))}</div>
+  ${files.length > 0 ? `<div class="doc-files">${files.join("")}</div>` : ""}
+</article>`;
+}
+
+function renderDocuments(doc: ExportDocument, ctx: RenderContext): string {
+  if (doc.documents.length === 0) return "";
+  return `<section class="documents" id="documents">
+  <h2>Documents</h2>
+  <p class="lead">The files attached to this conversation. A model sees a document only through a tool call, and every call is recorded on a step of the ledger: the pages listed here are all that any model was given. The original files, the stored text of their pages and the page images that were given are in the <span class="mono">documents/</span> folder of the bundle.</p>
+  ${doc.documents.map((d) => renderDocumentCard(d, ctx)).join("\n")}
+</section>`;
 }
 
 function renderMessage(m: ExportMessage, ctx: RenderContext): string {
   const who = m.role === "user" ? "You" : "Solver Agent";
-  const related = m.relatedEntries
-    .filter((id) => ctx.known.has(id))
-    .map((id) => `<a class="chip-link" href="#${escapeHtml(id)}">step ${ctx.indexOf.get(id)}</a>`)
-    .join("");
+  const related = [
+    ...(m.documents ?? []).map((d) => documentLink(d, ctx)),
+    ...m.relatedEntries
+      .filter((id) => ctx.known.has(id))
+      .map((id) => `<a class="chip-link" href="#${escapeHtml(id)}">step ${ctx.indexOf.get(id)}</a>`),
+  ].join("");
   return `<article class="msg ${m.role}" id="${escapeHtml(m.id)}">
   <div class="meta"><span class="role">${who}</span><span>·</span><span class="ts">${escapeHtml(formatDate(m.createdAt))}</span></div>
   <div class="bubble"><div class="markdown-body">${ctx.md(m.content)}</div>${related ? `<div class="chips-row" style="margin-top:12px">${related}</div>` : ""}</div>
@@ -520,8 +680,11 @@ function renderEntry(entry: ExportEntry, index: number, ctx: RenderContext): str
   if (note) body.push(note);
 
   if (c?.task) body.push(section("Task", `<div class="markdown-body">${ctx.md(c.task)}</div>`));
+  const documentSections = renderDocumentSections(entry, ctx);
   if (entry.body) body.push(`<div class="markdown-body">${ctx.md(entry.body)}</div>`);
-  else if (!c && !entry.verification && !entry.finalAnswer) body.push(`<p class="empty">No additional details.</p>`);
+  else if (!c && !entry.verification && !entry.finalAnswer && documentSections.length === 0) {
+    body.push(`<p class="empty">No additional details.</p>`);
+  }
 
   if (entry.finalAnswer && entry.finalAnswer !== entry.body) {
     body.push(`<div class="final-answer"><span class="label">Final answer</span><div class="markdown-body">${ctx.md(entry.finalAnswer)}</div></div>`);
@@ -529,6 +692,7 @@ function renderEntry(entry: ExportEntry, index: number, ctx: RenderContext): str
   if (c?.result) body.push(section("Result", `<div class="markdown-body">${ctx.md(c.result)}</div>`));
   if (c?.error) body.push(section("Error", codeBlock(c.error, "", "stderr")));
   body.push(...renderVerification(entry, ctx));
+  body.push(...documentSections);
 
   if (entry.dependsOn.length > 0) {
     body.push(section("Depends on", `<div class="chips-row">${entry.dependsOn.map((id) => entryLink(id, ctx)).join("")}</div>`));
@@ -564,7 +728,7 @@ function overview(doc: ExportDocument): string {
     `<div><span class="label">Status</span><div class="value">${pill(h.ledgerStatus)}</div></div>`,
   );
   cells.push(
-    `<div><span class="label">Session</span><div class="chips"><span class="chip">speed: ${escapeHtml(h.reasoningSpeed)}</span><span class="chip">${doc.entries.length} steps</span><span class="chip">${doc.messages.length} messages</span>${h.enabledTools
+    `<div><span class="label">Session</span><div class="chips"><span class="chip">speed: ${escapeHtml(h.reasoningSpeed)}</span><span class="chip">${doc.entries.length} steps</span><span class="chip">${doc.messages.length} messages</span>${doc.documents.length > 0 ? `<a class="chip" href="#documents">${doc.documents.length} document${doc.documents.length === 1 ? "" : "s"}</a>` : ""}${h.enabledTools
       .map((t) => `<span class="chip accent">${escapeHtml(t)}</span>`)
       .join("")}</div></div>`,
   );
@@ -602,6 +766,7 @@ export function renderHtml(doc: ExportDocument): string {
     md: (text) => markdownToHtml(text, { resolveFile: (id) => files.get(id) }),
     known,
     indexOf,
+    documents: new Set(doc.documents.map((d) => d.id)),
   };
 
   const items: TimelineItem[] = [
@@ -617,7 +782,14 @@ export function renderHtml(doc: ExportDocument): string {
       ? items.map((it) => (it.kind === "message" ? renderMessage(it.message, ctx) : renderEntry(it.entry, it.index, ctx)))
       : doc.prompts.map((p) =>
           renderMessage(
-            { id: `prompt-${p.index}`, role: "user", createdAt: p.createdAt, content: p.content, relatedEntries: [] },
+            {
+              id: `prompt-${p.index}`,
+              role: "user",
+              createdAt: p.createdAt,
+              content: p.content,
+              relatedEntries: [],
+              ...(p.documents ? { documents: p.documents } : {}),
+            },
             ctx,
           ),
         );
@@ -645,13 +817,14 @@ export function renderHtml(doc: ExportDocument): string {
 </div></header>
 <main class="page">
 ${overview(doc)}
+${renderDocuments(doc, ctx)}
 <div class="timeline">
 ${timeline.join("\n")}
 </div>
 <footer class="footer">
   <span>Exported ${escapeHtml(formatDate(h.exportedAt))} by Solver Agent ${escapeHtml(h.solverAgentVersion)}. Conversation <span class="mono">${escapeHtml(h.conversationId)}</span>, ledger <span class="mono">${escapeHtml(h.ledgerId)}</span>.</span>
   <span>System prompts SHA-256 <span class="mono">${escapeHtml(h.promptsSha256)}</span> (per-prompt hashes in <span class="mono">ledger.json</span>; recompute from <span class="mono">backend/src/agents/systemPrompts.ts</span> to verify).</span>
-  <span>Figures and files are loaded from the <span class="mono">artifacts/</span> and <span class="mono">code/</span> folders of the bundle; keep this file next to them.</span>
+  <span>Figures and files are loaded from the <span class="mono">artifacts/</span>, <span class="mono">code/</span> and <span class="mono">documents/</span> folders of the bundle; keep this file next to them.</span>
 </footer>
 </main>
 <script>${pageScript()}</script>

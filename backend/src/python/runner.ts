@@ -11,6 +11,12 @@ const RESULT_PREFIX = "__SOLVER_RUNNER_RESULT__";
 const RUNNER_PATH = path.resolve(__dirname, "..", "..", "python", "runner.py");
 
 /**
+ * Bytes of an input file encoded in one piece. A multiple of 3, so that the
+ * pieces of base64, put end to end, are the base64 of the whole file.
+ */
+const BASE64_PIECE_BYTES = 3 * 1024 * 1024;
+
+/**
  * Env vars that are safe (and sometimes necessary) to expose to sandboxed,
  * model-generated Python. Everything else from the backend process env —
  * notably OPENAI_API_KEY / ANTHROPIC_API_KEY / HUGGINGFACE_API_KEY /
@@ -94,11 +100,54 @@ interface PythonRunnerResultLine {
   }>;
 }
 
+/** A file the script may read, placed in the directory `SOLVER_INPUTS_DIR` names. */
+export interface RunnerInputFile {
+  /** Plain file name, unique within the run (see `isSafeInputFileName`). */
+  name: string;
+  data: Buffer;
+}
+
 export interface RunPythonOptions {
   /** Python source. Will be executed in a sandboxed tmp dir. */
   code: string;
   /** Override for `PYTHON_TIMEOUT_MS`. */
   timeoutMs?: number;
+  /** Override for `PYTHON_MAX_OUTPUT_BYTES`. */
+  maxOutputBytes?: number;
+  /**
+   * Files written, read-only, next to the script before it starts. They are
+   * not returned as artifacts.
+   */
+  inputFiles?: RunnerInputFile[];
+}
+
+/**
+ * Whether `name` can be the name of an input file: a plain file name, with
+ * no directory in it, that cannot be mistaken for an option or a hidden file.
+ * Same rule as SAFE_INPUT_NAME in python/runner.py.
+ */
+export function isSafeInputFileName(name: string): boolean {
+  return /^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,199}$/.test(name);
+}
+
+/**
+ * Checks the input files of a run: plain and distinct names.
+ * @throws ToolError `invalid_input_files` naming the first problem.
+ */
+export function checkInputFiles(files: ReadonlyArray<{ name: string }>): void {
+  const fail = (message: string): never => {
+    throw new ToolError("invalid_input_files", message);
+  };
+  const names = new Set<string>();
+  for (const file of files) {
+    if (!isSafeInputFileName(file.name)) {
+      fail(`"${file.name}" cannot be the name of an input file.`);
+    }
+    if (names.has(file.name)) {
+      fail(`Two input files are named "${file.name}".`);
+    }
+    names.add(file.name);
+  }
 }
 
 /**
@@ -149,12 +198,14 @@ function mimeTypeFor(name: string): string {
  * Execute Python source in the sandboxed runner. Stdout/stderr are returned
  * verbatim, except for the trailing `__SOLVER_RUNNER_RESULT__{...}` line
  * which is stripped from stdout and used to populate `exitCode` + artifacts.
+ * @throws ToolError `invalid_input_files` when the input files are not acceptable.
  */
 export async function runPython(options: RunPythonOptions): Promise<RunPythonResult> {
+  checkInputFiles(options.inputFiles ?? []);
   const timeoutMs = options.timeoutMs ?? env.PYTHON_TIMEOUT_MS;
   const start = Date.now();
 
-  const maxOutputBytes = env.PYTHON_MAX_OUTPUT_BYTES;
+  const maxOutputBytes = options.maxOutputBytes ?? env.PYTHON_MAX_OUTPUT_BYTES;
 
   return new Promise<RunPythonResult>((resolve, reject) => {
     const child = spawn(
@@ -241,9 +292,25 @@ export async function runPython(options: RunPythonOptions): Promise<RunPythonRes
       resolve(result);
     });
 
+    // A script that exits before it has read its input (no interpreter, a
+    // crash at startup) closes the pipe under a write in progress. "close"
+    // above reports what happened; the write error itself says nothing more.
+    child.stdin.on("error", () => undefined);
+
     try {
-      child.stdin.write(options.code);
-      child.stdin.end();
+      // One JSON object: the code, and the files the script may read. The
+      // runner writes those to disk before it starts the script. It is
+      // written piece by piece: a file has no size limit, a string has one.
+      const stdin = child.stdin;
+      stdin.write(`{"code":${JSON.stringify(options.code)},"inputFiles":[`);
+      (options.inputFiles ?? []).forEach((file, i) => {
+        stdin.write(`${i > 0 ? "," : ""}{"name":${JSON.stringify(file.name)},"data":"`);
+        for (let at = 0; at < file.data.length; at += BASE64_PIECE_BYTES) {
+          stdin.write(file.data.toString("base64", at, at + BASE64_PIECE_BYTES));
+        }
+        stdin.write('"}');
+      });
+      stdin.end("]}");
     } catch (err) {
       clearTimeout(timer);
       reject(

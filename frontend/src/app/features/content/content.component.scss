@@ -84,6 +84,14 @@
     transition: background var(--sa-transition-fast), border-color var(--sa-transition-fast);
   }
 
+  .reasoning-btn .btn-count {
+    padding: 0 5px;
+    border-radius: var(--sa-radius-full);
+    background: color-mix(in srgb, currentColor 18%, transparent);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.5;
+  }
+
   .reasoning-btn:hover {
     background: color-mix(in srgb, var(--sa-accent) 22%, transparent);
   }

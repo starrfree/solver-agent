@@ -13,3 +13,5 @@ python/__pycache__
 # Runtime
 tmp/
 artifacts/
+# Files kept on this machine (FILE_STORAGE_DIR=data/files)
+/data/

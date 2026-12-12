@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import Anthropic from "@anthropic-ai/sdk";
 import type {
   ContentBlock,
@@ -9,16 +11,21 @@ import type {
   TextBlockParam,
   Tool as AnthropicTool,
   ToolChoice as AnthropicToolChoice,
+  ToolUnion,
   ToolUseBlockParam,
   ToolResultBlockParam,
   ThinkingBlockParam,
   RedactedThinkingBlockParam,
+  Usage as AnthropicUsage,
+  WebFetchTool20260309,
+  WebSearchTool20260209,
 } from "@anthropic-ai/sdk/resources/messages/messages";
 import type {
   FunctionTool,
   Response,
   ResponseCreateParamsNonStreaming,
   ResponseFunctionToolCall,
+  ResponseFunctionWebSearch,
   ResponseInputItem,
   ResponseOutputItem,
   ResponseOutputMessage,
@@ -84,7 +91,39 @@ const RETRYABLE_STATUSES = new Set([408, 409, 425, 429, 500, 502, 503, 504, 529]
 // Claude Sonnet 4.6 caps non-beta requests at 64K output tokens, and adaptive
 // thinking is billed out of this same budget. We want the most headroom for
 // long proofs, so pin to that ceiling rather than trimming for cost.
-const DEFAULT_MAX_OUTPUT_TOKENS = 64_000;
+// const DEFAULT_MAX_OUTPUT_TOKENS = 64_000;
+const DEFAULT_MAX_OUTPUT_TOKENS = 128_000;
+
+// -------------------------------------------------------------------------
+// Anthropic server-side web tools, enabled by `options.webSearch`.
+//
+// Both run on Anthropic's infrastructure inside a single Messages API call:
+// the model searches / fetches, reads the results and keeps going without a
+// round-trip through our agent loops. `web_fetch` only accepts URLs that
+// already appeared in the conversation (user input or search results), so it
+// complements search by letting the model read a full page or PDF instead of
+// a snippet.
+// -------------------------------------------------------------------------
+
+const WEB_SEARCH_TOOL: WebSearchTool20260209 = {
+  type: "web_search_20260209",
+  name: "web_search",
+};
+
+const WEB_FETCH_TOOL: WebFetchTool20260309 = {
+  type: "web_fetch_20260309",
+  name: "web_fetch",
+  // Fetched documents stay in context for every later turn; cap a single
+  // page / PDF so one long paper cannot dominate the window.
+  max_content_tokens: 50_000,
+};
+
+/**
+ * The server-side tool loop stops with `pause_turn` after ~10 iterations; we
+ * resend the partial assistant turn so the model can finish. Bounded so a
+ * runaway search cannot loop forever inside one `createResponse` call.
+ */
+const MAX_PAUSE_TURN_CONTINUATIONS = 5;
 
 // -------------------------------------------------------------------------
 // previous_response_id cache.
@@ -158,6 +197,53 @@ function forgetConversation(id: string): void {
 }
 
 // -------------------------------------------------------------------------
+// History fidelity.
+//
+// The loops keep the exchange as OpenAI-shaped items and send all of it again
+// at each call. A thinking block is only valid after exactly what preceded it
+// when the model produced it: the system prompt, the tools and every earlier
+// message, block for block. Claude Fable 5.2 checks this on each request and
+// answers 400 ("The block is bound to a different conversation") when a block
+// comes back after anything else. The earlier models did not check.
+//
+// The items alone cannot give the model's turn back as it was: all the text
+// of a turn is gathered in one message item placed last, citations are not
+// kept, and a turn resumed after `pause_turn` was produced in two requests
+// with a user nudge between them. So every item of a response also carries,
+// in `__claudeTurn`, the messages that response added to the exchange as
+// they went over the wire. When a loop sends its items back, the first item
+// of a response puts these messages in the request and the others are
+// skipped: the turn is sent exactly as it was received, whichever of its
+// items the loop kept. Items without `__claudeTurn` (conversation messages
+// read from the database, items of another provider) are translated one by
+// one, as before.
+//
+// The user nudge that closes a trailing assistant turn has to stay in place
+// too. It is not in the caller's items, so it is put back wherever a response
+// follows an assistant turn directly, which is where it was sent.
+//
+// As a safety net, a request refused by that check is sent once more asking
+// the API to leave out the thinking blocks it finds invalid (see
+// `createResponse`). The run goes on, without that reasoning.
+// -------------------------------------------------------------------------
+
+/** What one response added to the exchange, exactly as it went over the wire. */
+interface ClaudeTurn {
+  /** Unique to the response, so that its items are recognised as one turn. */
+  id: string;
+  /** Assistant message(s), with the user nudge between two parts of a paused turn. */
+  messages: MessageParam[];
+}
+
+type WithClaudeTurn = { __claudeTurn?: ClaudeTurn };
+
+function claudeTurnOf(item: unknown): ClaudeTurn | undefined {
+  const turn = (item as WithClaudeTurn | null | undefined)?.__claudeTurn;
+  if (!turn || typeof turn.id !== "string" || !Array.isArray(turn.messages)) return undefined;
+  return turn.messages.length > 0 ? turn : undefined;
+}
+
+// -------------------------------------------------------------------------
 // Input translation: OpenAI ResponseInputItem[] → Anthropic system + messages.
 // -------------------------------------------------------------------------
 
@@ -170,8 +256,9 @@ interface TranslatedInput {
  * Group OpenAI-shaped input items into Anthropic `MessageParam` turns.
  * Developer / system messages are collected into the top-level `system`
  * prompt; assistant / user content is emitted as alternating message
- * params. Reasoning items round-trip via `thinking` blocks that preserve
- * the original Anthropic `signature` we stashed during the previous turn.
+ * params. The items of a response of this client are replaced by the turn
+ * they carry (see "History fidelity"). Other reasoning items round-trip via
+ * `thinking` blocks that preserve the Anthropic `signature` stashed on them.
  */
 function translateInputItems(items: ResponseInputItem[]): TranslatedInput {
   const systemChunks: string[] = [];
@@ -206,8 +293,26 @@ function translateInputItems(items: ResponseInputItem[]): TranslatedInput {
     }
   };
 
+  const replayedTurns = new Set<string>();
+
   for (const raw of items) {
     const item = raw as ResponseInputItem & Record<string, unknown>;
+
+    const turn = claudeTurnOf(item);
+    if (turn) {
+      if (replayedTurns.has(turn.id)) continue;
+      replayedTurns.add(turn.id);
+      flush();
+      // A response that follows an assistant turn directly was asked for
+      // with the user nudge after that turn. A turn that ends on tool calls
+      // is closed by their results instead (see the sanitizer).
+      const last = messages[messages.length - 1];
+      if (last && last.role === "assistant" && collectToolUseIds(last).length === 0) {
+        messages.push(CONTINUE_TURN_MESSAGE);
+      }
+      messages.push(...turn.messages);
+      continue;
+    }
 
     if (item.type === "message" || item.type === undefined) {
       const role = (item as { role?: string }).role;
@@ -295,8 +400,19 @@ function translateInputItems(items: ResponseInputItem[]): TranslatedInput {
       continue;
     }
 
-    // Other OpenAI-specific item types (computer_call, web_search, ...) are
-    // not produced by this codebase, so we silently drop them.
+    if (item.type === "web_search_call") {
+      // Server-tool blocks (search / fetch calls and their encrypted results)
+      // stashed by translateMessageToResponse. Calls without them came from
+      // OpenAI's hosted tool and cannot be replayed to Anthropic.
+      const blocks = (item as { __claudeBlocks?: ContentBlockParam[] }).__claudeBlocks;
+      if (blocks && blocks.length > 0) {
+        push("assistant", blocks, "regular");
+      }
+      continue;
+    }
+
+    // Other OpenAI-specific item types (computer_call, ...) are not produced
+    // by this codebase, so we silently drop them.
   }
 
   flush();
@@ -507,20 +623,26 @@ function toolResultContent(
 // Tools translation: OpenAI FunctionTool → Anthropic Tool.
 // -------------------------------------------------------------------------
 
-function translateTools(tools: FunctionTool[] | undefined): AnthropicTool[] | undefined {
-  if (!tools || tools.length === 0) return undefined;
-  return tools.map((t) => {
+function translateTools(
+  tools: FunctionTool[] | undefined,
+  webSearch: boolean | undefined,
+): ToolUnion[] | undefined {
+  const result: ToolUnion[] = (tools ?? []).map((t) => {
     const params = (t.parameters ?? {
       type: "object",
       properties: {},
     }) as AnthropicTool["input_schema"];
-    const result: AnthropicTool = {
+    const tool: AnthropicTool = {
       name: t.name,
       input_schema: params,
     };
-    if (t.description) result.description = t.description;
-    return result;
+    if (t.description) tool.description = t.description;
+    return tool;
   });
+  if (webSearch) {
+    result.push(WEB_SEARCH_TOOL, WEB_FETCH_TOOL);
+  }
+  return result.length > 0 ? result : undefined;
 }
 
 function translateToolChoice(
@@ -553,11 +675,61 @@ function translateToolChoice(
 // Response translation: Anthropic Message → OpenAI Response shape.
 // -------------------------------------------------------------------------
 
-function translateMessageToResponse(message: Message): Response {
+type ClaudeWebSearchCall = ResponseFunctionWebSearch & {
+  __claudeBlocks?: ContentBlockParam[];
+};
+
+/**
+ * Server-tool blocks (`server_tool_use` plus every `*_tool_result` block the
+ * web tools emit — including the code-execution blocks web search uses for
+ * dynamic result filtering) are executed by Anthropic, not by our handlers.
+ */
+function isServerToolBlock(block: ContentBlock): boolean {
+  return block.type === "server_tool_use" || block.type.endsWith("_tool_result");
+}
+
+/**
+ * Wrap a contiguous run of server-tool blocks in an OpenAI `web_search_call`
+ * item. The raw blocks ride along in `__claudeBlocks` so callers that re-feed
+ * `web_search_call` items (side-talk, Reference Seeker) replay them verbatim:
+ * Anthropic needs them to keep thinking signatures and citations valid.
+ */
+function toWebSearchCall(blocks: ContentBlock[], index: number): ClaudeWebSearchCall {
+  const call = blocks.find(
+    (b): b is Extract<ContentBlock, { type: "server_tool_use" }> =>
+      b.type === "server_tool_use" && (b.name === "web_search" || b.name === "web_fetch"),
+  );
+  const input = (call?.input ?? {}) as { query?: unknown; url?: unknown };
+  const action: ResponseFunctionWebSearch["action"] =
+    call?.name === "web_fetch"
+      ? { type: "open_page", url: typeof input.url === "string" ? input.url : null }
+      : { type: "search", query: typeof input.query === "string" ? input.query : "" };
+  return {
+    id: call?.id ?? `claude_server_tool_${index}`,
+    type: "web_search_call",
+    status: "completed",
+    action,
+    __claudeBlocks: blocks as ContentBlockParam[],
+  };
+}
+
+function translateMessageToResponse(message: Message, turn?: ClaudeTurn): Response {
   const output: ResponseOutputItem[] = [];
   const textParts: { type: "output_text"; text: string; annotations: [] }[] = [];
+  let serverBlocks: ContentBlock[] = [];
+
+  const flushServerBlocks = () => {
+    if (serverBlocks.length === 0) return;
+    output.push(toWebSearchCall(serverBlocks, output.length) as ResponseOutputItem);
+    serverBlocks = [];
+  };
 
   for (const block of message.content as ContentBlock[]) {
+    if (isServerToolBlock(block)) {
+      serverBlocks.push(block);
+      continue;
+    }
+    flushServerBlocks();
     switch (block.type) {
       case "thinking": {
         const item: ResponseReasoningItem & { __claudeSignature?: string } = {
@@ -601,11 +773,12 @@ function translateMessageToResponse(message: Message): Response {
         break;
       }
       default:
-        // Server-tool blocks (web_search, code_execution, ...) are not
-        // enabled by this codebase. Drop silently.
+        // Other block types (container uploads, ...) are not produced by
+        // the tools this codebase enables. Drop silently.
         break;
     }
   }
+  flushServerBlocks();
 
   if (textParts.length > 0) {
     const msg: ResponseOutputMessage = {
@@ -616,6 +789,13 @@ function translateMessageToResponse(message: Message): Response {
       content: textParts,
     };
     output.push(msg);
+  }
+
+  // Each item can give the whole turn back (see "History fidelity").
+  if (turn) {
+    for (const item of output) {
+      (item as WithClaudeTurn).__claudeTurn = turn;
+    }
   }
 
   const aggregateText = textParts.map((p) => p.text).join("");
@@ -681,11 +861,14 @@ export async function createResponse(options: CreateResponseOptions): Promise<Re
   const rawMessages: MessageParam[] = prior
     ? [...prior, ...translatedNew.messages]
     : translatedNew.messages;
-  const messages = sanitizeMessagesForAnthropic(rawMessages, {
-    ...(options.previousResponseId !== undefined
-      ? { previousResponseId: options.previousResponseId }
-      : {}),
-  });
+  const messages = ensureEndsWithUserTurn(
+    sanitizeMessagesForAnthropic(rawMessages, {
+      ...(options.previousResponseId !== undefined
+        ? { previousResponseId: options.previousResponseId }
+        : {}),
+    }),
+    options.model,
+  );
   const system = mergeSystem(
     options.instructions,
     translatedNew.system,
@@ -694,8 +877,14 @@ export async function createResponse(options: CreateResponseOptions): Promise<Re
   const claudeEffort = toClaudeEffort(
     (options.reasoning?.effort ?? undefined) as ReasoningEffort | undefined,
   );
-  const tools = translateTools(options.tools);
-  const toolChoice = translateToolChoice(options.toolChoice, options.parallelToolCalls);
+  const tools = translateTools(options.tools, options.webSearch);
+  // The web tools filter results via programmatic tool calling, which the API
+  // refuses to combine with `disable_parallel_tool_use`. Every caller's loop
+  // already dispatches all function calls of a turn, so dropping it is safe.
+  const toolChoice = translateToolChoice(
+    options.toolChoice,
+    options.webSearch ? undefined : options.parallelToolCalls,
+  );
 
   const body: MessageCreateParamsNonStreaming = {
     model: options.model,
@@ -718,32 +907,223 @@ export async function createResponse(options: CreateResponseOptions): Promise<Re
     ...(options.promptCacheKey ? { metadata: { user_id: options.promptCacheKey } } : {}),
   };
 
-  const requestOptions = options.signal ? { signal: options.signal } : undefined;
+  // A loop whose history failed the check on thinking blocks keeps asking
+  // for the invalid ones to be left out: they stay in its history.
+  const loopKey = Array.isArray(options.input) ? options.input : undefined;
+  let dropInvalidThinking = loopKey !== undefined && loopsDroppingThinking.has(loopKey);
+  const send = async (request: MessageCreateParamsNonStreaming): Promise<Message> => {
+    if (!dropInvalidThinking) {
+      try {
+        return await sendMessage(request, options.signal);
+      } catch (err) {
+        if (!isThinkingPrefixMismatch(err)) throw err;
+        dropInvalidThinking = true;
+        if (loopKey) loopsDroppingThinking.add(loopKey);
+        logger.error(
+          { model: options.model, error: (err as { message?: string }).message },
+          "Anthropic refused thinking blocks sent back after a changed history; " +
+            "retrying with the invalid blocks left out (this loop continues without that reasoning)",
+        );
+      }
+    }
+    const reply = await sendMessage(request, options.signal, true);
+    const dropped = (
+      (reply as { input_transformations?: { type?: string; path?: string; reason?: string }[] | null })
+        .input_transformations ?? []
+    ).filter((t) => t.type === "thinking_dropped");
+    if (dropped.length > 0) {
+      logger.warn(
+        {
+          model: options.model,
+          dropped: dropped.length,
+          first: dropped.slice(0, 5).map((t) => `${t.path} (${t.reason})`),
+        },
+        "Anthropic left out thinking blocks that were no longer valid",
+      );
+    }
+    return reply;
+  };
+
+  // What this response adds to the exchange, as it goes over the wire: the
+  // assistant turn, in several parts when it was paused, each resumed after
+  // a user nudge.
+  const turnMessages: MessageParam[] = [];
+  const addToTurn = (part: Message): void => {
+    if (part.content.length === 0) return;
+    if (turnMessages.length > 0) turnMessages.push(CONTINUE_TURN_MESSAGE);
+    turnMessages.push({ role: "assistant", content: part.content as ContentBlockParam[] });
+  };
+
+  let message = await send(body);
+  addToTurn(message);
+  for (
+    let continuation = 0;
+    message.stop_reason === "pause_turn" && continuation < MAX_PAUSE_TURN_CONTINUATIONS;
+    continuation += 1
+  ) {
+    // Recent models reject a trailing assistant message (no prefill), even
+    // one that only holds the paused server-tool blocks, so the partial turn
+    // is followed by an explicit user nudge.
+    const next = await send({
+      ...body,
+      messages:
+        turnMessages.length > 0
+          ? [...messages, ...turnMessages, CONTINUE_TURN_MESSAGE]
+          : messages,
+      ...(message.container?.id ? { container: message.container.id } : {}),
+    });
+    addToTurn(next);
+    message = mergePausedTurn(message, next);
+  }
+  if (message.stop_reason === "pause_turn") {
+    logger.warn(
+      { model: options.model, continuations: MAX_PAUSE_TURN_CONTINUATIONS },
+      "Anthropic turn still paused after the continuation budget; returning partial turn",
+    );
+  }
+  if ((message.stop_reason as string | null) === "refusal") {
+    logger.warn(
+      {
+        model: options.model,
+        stopDetails: (message as { stop_details?: unknown }).stop_details ?? null,
+      },
+      "Anthropic declined to answer (stop_reason 'refusal'); the turn may be empty",
+    );
+  }
+
+  const response = translateMessageToResponse(
+    message,
+    turnMessages.length > 0 ? { id: randomUUID(), messages: turnMessages } : undefined,
+  );
+  rememberConversation(response.id, [...messages, ...turnMessages]);
+  // The predecessor in this chain (if any) is now superseded and will
+  // never be recalled again — drop it so the chain stays at one entry.
+  if (options.previousResponseId !== undefined) {
+    forgetConversation(options.previousResponseId);
+  }
+  return response;
+}
+
+const CONTINUE_TURN_MESSAGE: MessageParam = {
+  role: "user",
+  content: [{ type: "text", text: "Continue." }],
+};
+
+/**
+ * Recent Claude models reject requests whose last message is an assistant
+ * turn ("does not support assistant message prefill"). Nothing in this
+ * codebase relies on prefill, so a trailing assistant turn (e.g. a loop that
+ * re-calls after a response with neither tool calls nor a final message) is
+ * closed with a user nudge instead of failing the whole run.
+ */
+function ensureEndsWithUserTurn(messages: MessageParam[], model: string): MessageParam[] {
+  const last = messages[messages.length - 1];
+  if (!last || last.role !== "assistant") return messages;
+  logger.warn(
+    {
+      model,
+      lastBlocks: Array.isArray(last.content) ? last.content.map((b) => b.type) : ["text"],
+    },
+    "Claude client appended a user nudge after a trailing assistant turn",
+  );
+  return [...messages, CONTINUE_TURN_MESSAGE];
+}
+
+/**
+ * Fold a `pause_turn` continuation into the paused message, for the items
+ * handed to the caller: the continuation only carries the blocks generated
+ * after the pause, and each request is billed separately, so contents are
+ * concatenated and usage summed. The history keeps the two parts apart.
+ */
+function mergePausedTurn(paused: Message, next: Message): Message {
+  const sum = (a: number | null | undefined, b: number | null | undefined) =>
+    (a ?? 0) + (b ?? 0);
+  const p = paused.usage;
+  const n = next.usage;
+  const usage: AnthropicUsage = {
+    ...n,
+    input_tokens: sum(p?.input_tokens, n?.input_tokens),
+    output_tokens: sum(p?.output_tokens, n?.output_tokens),
+    cache_read_input_tokens: sum(p?.cache_read_input_tokens, n?.cache_read_input_tokens),
+    cache_creation_input_tokens: sum(
+      p?.cache_creation_input_tokens,
+      n?.cache_creation_input_tokens,
+    ),
+    server_tool_use: {
+      web_search_requests: sum(
+        p?.server_tool_use?.web_search_requests,
+        n?.server_tool_use?.web_search_requests,
+      ),
+      web_fetch_requests: sum(
+        p?.server_tool_use?.web_fetch_requests,
+        n?.server_tool_use?.web_fetch_requests,
+      ),
+    },
+  };
+  return { ...next, content: [...paused.content, ...next.content], usage };
+}
+
+/**
+ * Beta that lets a request say what to do with thinking blocks that fail the
+ * check described under "History fidelity".
+ */
+const THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01";
+
+/** The one part of that 400 error's message that is meant to be matched. */
+const THINKING_PREFIX_MISMATCH = "The block is bound to a different conversation";
+
+/** Input arrays of the loops that have to keep asking for invalid thinking blocks to be left out. */
+const loopsDroppingThinking = new WeakSet<object>();
+
+function isThinkingPrefixMismatch(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const { status, message } = err as { status?: number; message?: unknown };
+  return status === 400 && String(message ?? "").includes(THINKING_PREFIX_MISMATCH);
+}
+
+/**
+ * Single Messages API call with retry on transient failures. With
+ * `dropInvalidThinking`, the API leaves out the thinking blocks that fail its
+ * check instead of refusing the request.
+ */
+async function sendMessage(
+  body: MessageCreateParamsNonStreaming,
+  signal: AbortSignal | undefined,
+  dropInvalidThinking = false,
+): Promise<Message> {
+  // `block_binding` is not in the types of the installed SDK.
+  const request = (
+    dropInvalidThinking
+      ? {
+          ...body,
+          thinking: {
+            type: "adaptive",
+            block_binding: { prefix_mismatch_behavior: "drop_block" },
+          },
+        }
+      : body
+  ) as MessageStreamParams;
+  const requestOptions =
+    signal || dropInvalidThinking
+      ? {
+          ...(signal ? { signal } : {}),
+          ...(dropInvalidThinking ? { headers: { "anthropic-beta": THINKING_BINDING_BETA } } : {}),
+        }
+      : undefined;
 
   let attempt = 0;
   let lastError: unknown;
   while (attempt < DEFAULT_RETRIES) {
     attempt += 1;
-    if (options.signal?.aborted) {
+    if (signal?.aborted) {
       throw new AbortError("Aborted before Anthropic Messages API call");
     }
     try {
       // Anthropic enforces streaming for large max_tokens requests. Use the
       // SDK stream helper and collect the final message to keep our existing
       // non-streaming call contract.
-      const stream = anthropic.messages.stream(body as MessageStreamParams, requestOptions);
-      const message = (await stream.finalMessage()) as Message;
-      const response = translateMessageToResponse(message);
-      rememberConversation(response.id, [
-        ...messages,
-        { role: "assistant", content: message.content as ContentBlockParam[] },
-      ]);
-      // The predecessor in this chain (if any) is now superseded and will
-      // never be recalled again — drop it so the chain stays at one entry.
-      if (options.previousResponseId !== undefined) {
-        forgetConversation(options.previousResponseId);
-      }
-      return response;
+      const stream = anthropic.messages.stream(request, requestOptions);
+      return (await stream.finalMessage()) as Message;
     } catch (err) {
       lastError = err;
       if (isAbort(err)) throw err;
@@ -796,7 +1176,8 @@ export async function runManualAgentLoop(
       if (
         item.type === "reasoning" ||
         item.type === "function_call" ||
-        item.type === "message"
+        item.type === "message" ||
+        item.type === "web_search_call"
       ) {
         input.push(item as ResponseInputItem);
       }

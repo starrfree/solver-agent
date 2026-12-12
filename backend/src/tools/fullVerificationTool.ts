@@ -3,6 +3,11 @@ import { isAbort } from "../agents/openaiClient";
 import { eventBus, trackAgentActivity } from "../events/eventBus";
 import { ledgerRepo } from "../repositories/ledgerRepo";
 import { logger } from "../util/logger";
+import {
+  documentTraceArtifacts,
+  newDocumentTrace,
+  recordUnfinishedDocumentAccesses,
+} from "./documentTools";
 import { ToolContext, ToolHandler } from "./types";
 
 interface VerifyFullArgs {
@@ -26,6 +31,9 @@ export const verifyFullSolutionHandler: ToolHandler = async (
     });
   }
 
+  // Everything the verifier is given from the attached documents is collected
+  // here and saved with its verdict.
+  const trace = newDocumentTrace("full_verification");
   try {
     const ledger = await ledgerRepo.requireById(ctx.ledger._id);
     const entries = await ledgerRepo.listEntries(ledger._id);
@@ -42,7 +50,7 @@ export const verifyFullSolutionHandler: ToolHandler = async (
             entries,
             candidateAnswer: args.candidateAnswer,
           },
-          ctx,
+          { ...ctx, documentTrace: trace },
         ),
     );
 
@@ -61,9 +69,13 @@ export const verifyFullSolutionHandler: ToolHandler = async (
         },
       },
       tool: "full_verification",
-      artifacts: { openaiResponseIds: verdict.openaiResponseIds },
+      artifacts: {
+        openaiResponseIds: verdict.openaiResponseIds,
+        ...documentTraceArtifacts(trace),
+      },
       reasoningSpeed: ctx.reasoningSpeed,
     });
+    trace.accesses.length = 0;
     eventBus.emit({
       type: "ledger.entry.added",
       ledgerId: ledger._id,
@@ -89,6 +101,14 @@ export const verifyFullSolutionHandler: ToolHandler = async (
       issues: verdict.issues,
     });
   } catch (err) {
+    // No 'verification' entry was written (or the failure came after it, in
+    // which case the trace is already empty): record what was read.
+    await recordUnfinishedDocumentAccesses(
+      ctx,
+      trace.agent,
+      trace.accesses,
+      "a full verification",
+    );
     if (isAbort(err)) throw err;
     logger.error({ err }, "verify_full_solution failed");
     return JSON.stringify({

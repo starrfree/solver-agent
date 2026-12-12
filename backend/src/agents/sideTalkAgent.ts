@@ -44,7 +44,7 @@ export interface RunSideTalkInput {
   messages: ConversationMessage[];
   /** The new question being asked. */
   question: string;
-  /** When true, expose OpenAI's hosted web_search tool to the model. */
+  /** When true, expose the provider's hosted web tools to the model. */
   webSearch?: boolean;
 }
 

@@ -1,6 +1,10 @@
 import { env } from "../config/env";
 import { ReasoningSpeed } from "../db/types";
-import { ComputationResult, runComputationSubAgent } from "./symbolicAgent";
+import {
+  ComputationInputs,
+  ComputationResult,
+  runComputationSubAgent,
+} from "./symbolicAgent";
 import { NUMERICAL_AGENT_PROMPT } from "./systemPrompts";
 
 export async function runNumericalAgent(input: {
@@ -8,6 +12,7 @@ export async function runNumericalAgent(input: {
   context?: string;
   reasoningSpeed: ReasoningSpeed;
   signal?: AbortSignal;
+  inputs?: ComputationInputs;
 }): Promise<ComputationResult> {
   return runComputationSubAgent({
     instructions: NUMERICAL_AGENT_PROMPT,
@@ -18,5 +23,6 @@ export async function runNumericalAgent(input: {
     pythonTimeoutMs: env.PYTHON_HEAVY_TIMEOUT_MS,
     ...(input.context !== undefined ? { context: input.context } : {}),
     ...(input.signal ? { signal: input.signal } : {}),
+    ...(input.inputs ? { inputs: input.inputs } : {}),
   });
 }

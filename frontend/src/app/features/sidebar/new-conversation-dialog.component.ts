@@ -8,11 +8,13 @@ import {
   inject,
   output,
   signal,
+  viewChild,
 } from "@angular/core";
 import { FormsModule } from "@angular/forms";
 
 import { DEFAULT_REASONING_SPEED, ReasoningSpeed } from "../../core/api/dto";
 import { DraftStoreService } from "../../core/state/draft-store.service";
+import { AttachmentPickerComponent } from "../../shared/attachment-picker.component";
 import { IconComponent } from "../../shared/icon.component";
 
 export interface NewConversationPayload {
@@ -20,12 +22,14 @@ export interface NewConversationPayload {
   reasoningSpeed: ReasoningSpeed;
   cyAnalyst: boolean;
   referenceSeeker: boolean;
+  /** Uploads to attach to the problem. */
+  documentIds: string[];
 }
 
 @Component({
   selector: "sa-new-conversation-dialog",
   standalone: true,
-  imports: [FormsModule, IconComponent],
+  imports: [FormsModule, IconComponent, AttachmentPickerComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `<div
     class="overlay"
@@ -56,6 +60,15 @@ export interface NewConversationPayload {
           (keydown)="onKeyDown($event)"
         ></textarea>
         <p class="hint">Press <kbd>Cmd/Ctrl + Enter</kbd> to start.</p>
+
+        <div class="attach">
+          <span class="effort-label">Attach documents</span>
+          <sa-attachment-picker layout="panel" [disabled]="busy()" />
+          <p class="hint">
+            The solver reads them page by page, when it needs to. Every page it
+            is given is recorded in the ledger.
+          </p>
+        </div>
 
         <div class="effort">
           <span class="effort-label">Reasoning effort</span>
@@ -139,6 +152,7 @@ export interface NewConversationPayload {
           type="button"
           class="btn-primary"
           [disabled]="!canSubmit()"
+          [title]="submitTitle()"
           (click)="submit()"
         >
           Start solving
@@ -207,6 +221,7 @@ export interface NewConversationPayload {
         display: flex;
         flex-direction: column;
         gap: 8px;
+        overflow-y: auto;
       }
       label {
         font-size: var(--sa-fs-sm);
@@ -243,7 +258,8 @@ export interface NewConversationPayload {
         background: var(--sa-surface-active);
         border: 1px solid var(--sa-border);
       }
-      .effort {
+      .effort,
+      .attach {
         margin-top: 6px;
         display: flex;
         flex-direction: column;
@@ -440,13 +456,21 @@ export class NewConversationDialogComponent implements AfterViewInit {
   readonly busy = signal(false);
 
   @ViewChild("textarea", { static: true }) textareaEl!: ElementRef<HTMLTextAreaElement>;
+  private readonly picker = viewChild.required(AttachmentPickerComponent);
 
   ngAfterViewInit(): void {
     setTimeout(() => this.textareaEl.nativeElement.focus(), 50);
   }
 
   canSubmit(): boolean {
-    return this.problem.trim().length > 0 && !this.busy();
+    return this.problem.trim().length > 0 && !this.busy() && !this.picker().blocking();
+  }
+
+  /** Why the button is disabled, when the documents are the reason. */
+  submitTitle(): string {
+    if (this.picker().busy()) return "Wait for the documents to finish uploading.";
+    if (this.picker().hasFailed()) return "Remove the documents that were refused first.";
+    return "";
   }
 
   onProblemChange(value: string): void {
@@ -470,11 +494,16 @@ export class NewConversationDialogComponent implements AfterViewInit {
     if (!this.canSubmit()) return;
     this.busy.set(true);
     this.drafts.clear(NewConversationDialogComponent.DRAFT_KEY);
+    const documentIds = this.picker().documentIds();
+    // The uploads now go with the problem: closing the dialog must not
+    // withdraw them.
+    this.picker().markSent();
     this.create.emit({
       problem: this.problem.trim(),
       reasoningSpeed: this.reasoningSpeed(),
       cyAnalyst: this.cyAnalyst(),
       referenceSeeker: this.referenceSeeker(),
+      documentIds,
     });
   }
 

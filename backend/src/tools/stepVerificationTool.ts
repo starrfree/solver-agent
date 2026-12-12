@@ -1,8 +1,14 @@
 import { isAbort } from "../agents/openaiClient";
 import { runStepVerificationAgent } from "../agents/stepVerificationAgent";
+import { expandDocumentReads } from "../documents/access";
 import { eventBus, trackAgentActivity } from "../events/eventBus";
 import { ledgerRepo } from "../repositories/ledgerRepo";
 import { logger } from "../util/logger";
+import {
+  documentTraceArtifacts,
+  newDocumentTrace,
+  recordUnfinishedDocumentAccesses,
+} from "./documentTools";
 import { ToolContext, ToolHandler } from "./types";
 
 interface VerifyStepArgs {
@@ -24,6 +30,9 @@ export const verifyStepHandler: ToolHandler = async (
     return JSON.stringify({ ok: false, error: "Field 'entryId' is required." });
   }
 
+  // Everything the verifier is given from the attached documents is collected
+  // here and saved with its verdict.
+  const trace = newDocumentTrace("step_verification");
   try {
     const target = await ledgerRepo.findEntry(args.entryId);
     if (!target || target.ledgerId !== ctx.ledger._id) {
@@ -36,6 +45,18 @@ export const verifyStepHandler: ToolHandler = async (
       target.dependsOn.length > 0
         ? await ledgerRepo.findEntries(ctx.ledger._id, target.dependsOn)
         : [];
+    // The pages behind the 'document_read' entries involved are handed to the
+    // verifier as text. They are counted among what it was given.
+    const documentTexts = await expandDocumentReads(ctx.conversation._id, [
+      target,
+      ...dependencies,
+    ]);
+    for (const entry of [target, ...dependencies]) {
+      if (!documentTexts.has(entry._id)) continue;
+      for (const access of entry.artifacts?.documentAccesses ?? []) {
+        if (access.kind === "text") trace.accesses.push({ ...access, agent: trace.agent });
+      }
+    }
 
     const verdict = await trackAgentActivity(
       {
@@ -49,8 +70,9 @@ export const verifyStepHandler: ToolHandler = async (
             target,
             dependencies,
             focus: args.focus ?? "",
+            documentTexts,
           },
-          ctx,
+          { ...ctx, documentTrace: trace },
         ),
     );
 
@@ -71,9 +93,13 @@ export const verifyStepHandler: ToolHandler = async (
         },
       },
       tool: "step_verification",
-      artifacts: { openaiResponseIds: verdict.openaiResponseIds },
+      artifacts: {
+        openaiResponseIds: verdict.openaiResponseIds,
+        ...documentTraceArtifacts(trace),
+      },
       reasoningSpeed: ctx.reasoningSpeed,
     });
+    trace.accesses.length = 0;
     eventBus.emit({
       type: "ledger.entry.added",
       ledgerId: ctx.ledger._id,
@@ -100,6 +126,14 @@ export const verifyStepHandler: ToolHandler = async (
       counterExample: verdict.counterExample,
     });
   } catch (err) {
+    // No 'verification' entry was written (or the failure came after it, in
+    // which case the trace is already empty): record what was read.
+    await recordUnfinishedDocumentAccesses(
+      ctx,
+      trace.agent,
+      trace.accesses,
+      "a step verification",
+    );
     if (isAbort(err)) throw err;
     logger.error({ err }, "verify_step failed");
     return JSON.stringify({

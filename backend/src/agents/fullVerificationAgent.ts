@@ -1,7 +1,8 @@
 import type { ResponseInputItem } from "openai/resources/responses/responses";
 
 import { env } from "../config/env";
-import { Ledger, LedgerEntry } from "../db/types";
+import { Ledger, LedgerEntry, StoredDocument } from "../db/types";
+import { buildDocumentManifest } from "../documents/manifest";
 import type { ToolContext } from "../tools/types";
 import { logger } from "../util/logger";
 import {
@@ -12,7 +13,7 @@ import {
   findFunctionCalls,
 } from "./llmClient";
 import { dispatchVerificationTool } from "./stepVerificationAgent";
-import { FULL_VERIFICATION_PROMPT } from "./systemPrompts";
+import { FULL_VERIFICATION_PROMPT, VERIFICATION_DOCUMENTS_NOTE } from "./systemPrompts";
 import { buildVerificationSubAgentTools, fullVerificationSchema } from "./toolSchemas";
 
 export interface FullVerdict {
@@ -32,12 +33,18 @@ export async function runFullVerificationAgent(
   input: RunFullVerificationInput,
   parentCtx: ToolContext,
 ): Promise<FullVerdict> {
-  const initialMessage = buildPrompt(input);
+  const documents = parentCtx.documents ?? [];
+  const initialMessage = buildPrompt(input, documents);
   const tools = buildVerificationSubAgentTools({
     cyAnalyst: parentCtx.conversation.additionalTools?.cyAnalyst ?? false,
     referenceSeeker:
       parentCtx.conversation.additionalTools?.referenceSeeker ?? false,
+    documents: documents.length > 0,
   });
+  const instructions =
+    documents.length > 0
+      ? `${FULL_VERIFICATION_PROMPT}\n\n${VERIFICATION_DOCUMENTS_NOTE}`
+      : FULL_VERIFICATION_PROMPT;
   const inputItems: ResponseInputItem[] = [
     { type: "message", role: "user", content: initialMessage },
   ];
@@ -50,7 +57,7 @@ export async function runFullVerificationAgent(
     const response = await createResponse({
       reasoningSpeed: parentCtx.reasoningSpeed,
       reasoningRole: "full_verification",
-      instructions: FULL_VERIFICATION_PROMPT,
+      instructions,
       input: inputItems,
       tools,
       reasoning: {
@@ -114,7 +121,16 @@ export async function runFullVerificationAgent(
   };
 }
 
-function buildPrompt(input: RunFullVerificationInput): string {
+/**
+ * Exported so that what the full verifier is told about documents is
+ * unit-testable. Unlike the step verifier, it is not given the text behind
+ * 'document_read' entries: the whole ledger may cite hundreds of pages. It
+ * sees which pages each entry recorded and reads those it wants to check.
+ */
+export function buildPrompt(
+  input: RunFullVerificationInput,
+  documents: readonly StoredDocument[] = [],
+): string {
   const lines: string[] = [];
   lines.push("Problem statement:");
   lines.push(input.ledger.problemStatement);
@@ -122,6 +138,11 @@ function buildPrompt(input: RunFullVerificationInput): string {
     lines.push("");
     lines.push("Normalized problem:");
     lines.push(input.ledger.normalizedProblem);
+  }
+  const manifest = buildDocumentManifest(documents);
+  if (manifest) {
+    lines.push("");
+    lines.push(manifest);
   }
   lines.push("");
   lines.push("Final answer candidate:");

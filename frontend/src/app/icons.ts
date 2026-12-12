@@ -60,7 +60,16 @@ import {
   MessageSquarePlusIcon,
   Maximize2,
   Minus,
-  Waypoints
+  Waypoints,
+  BookOpenText,
+  ChevronLeft,
+  Eye,
+  FileSearch,
+  FileText,
+  Files,
+  Quote,
+  Table,
+  Upload,
 } from "lucide-angular";
 
 export const APP_ICONS = {
@@ -121,4 +130,13 @@ export const APP_ICONS = {
   Maximize2,
   Minus,
   Waypoints,
+  BookOpenText,
+  ChevronLeft,
+  Eye,
+  FileSearch,
+  FileText,
+  Files,
+  Quote,
+  Table,
+  Upload,
 };

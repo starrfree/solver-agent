@@ -15,7 +15,7 @@ const EnvSchema = z.object({
   /**
    * Optional JSON object overriding / extending the built-in model pricing
    * table used for cost tracking, e.g.
-   * `{"gpt-5.6-sol":{"input":4,"cachedInput":0.4,"output":20}}` (USD per 1M tokens).
+   * `{"gpt-6.2-sol":{"input":2,"cachedInput":0.1,"output":10}}` (USD per 1M tokens).
    * Merged on top of the defaults in `config/pricing.ts`.
    */
   MODEL_PRICING_JSON: z.string().optional(),
@@ -44,12 +44,41 @@ const EnvSchema = z.object({
   AGENT_MAX_TURNS: z.coerce.number().int().positive().default(40),
   SUB_AGENT_MAX_TURNS: z.coerce.number().int().positive().default(12),
 
+  // --- File storage ------------------------------------------------------------
+  // Where the bytes of files go: the attached documents, and the files
+  // computations produce. MongoDB holds their records only.
+
+  /**
+   * The directory of this machine in which the files are kept. Relative to
+   * `backend/`.
+   */
+  FILE_STORAGE_DIR: z.string().default("data/files"),
+
+  // --- Attached documents ------------------------------------------------------
+  // Documents are kept on this machine: neither their size nor their number
+  // is limited. The settings below bound what a model is given of them.
+
+  /** Most characters of a document one `read_document` call returns to a model. */
+  DOCUMENT_READ_MAX_CHARS: z.coerce.number().int().positive().default(40_000),
+  /**
+   * Most model calls of the Document Reader in one lookup: all but the last
+   * are rounds of searches and reads, the last is its report. Its own
+   * setting, not `SUB_AGENT_MAX_TURNS`: a lookup in a long document is many
+   * small steps of a few seconds each.
+   */
+  DOCUMENT_READER_MAX_TURNS: z.coerce.number().int().min(2).default(30),
+  /**
+   * Most characters the Document Reader's tools return in one lookup (about
+   * four characters to a token); past it, it is told to report. Keeps a
+   * lookup within the context window of the model, and its cost bounded.
+   */
+  DOCUMENT_READER_MAX_CHARS: z.coerce.number().int().positive().default(400_000),
+
   PORT: z.coerce.number().int().positive().default(3000),
   LOG_LEVEL: z
     .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"])
     .default("info"),
   CORS_ORIGIN: z.string().default("*"),
-
   NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
 });
 

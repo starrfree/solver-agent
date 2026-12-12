@@ -10,16 +10,18 @@ import {
 import { LedgerEntryArtifact } from "../../core/api/dto";
 import { ConversationStoreService } from "../../core/state/conversation-store.service";
 import { LayoutService } from "../../core/state/layout.service";
+import { hasDocumentRecord } from "../../core/utils/documents";
 import { EmptyStateComponent } from "../../shared/empty-state.component";
 import { IconComponent } from "../../shared/icon.component";
 import { CodeTabComponent } from "./tabs/code-tab.component";
+import { DocumentTabComponent } from "./tabs/document-tab.component";
 import { EntryContentTabComponent } from "./tabs/entry-content-tab.component";
 import { FilesTabComponent } from "./tabs/files-tab.component";
 import { FinalAnswerTabComponent } from "./tabs/final-answer-tab.component";
 import { OutputTabComponent } from "./tabs/output-tab.component";
 import { PlotTabComponent } from "./tabs/plot-tab.component";
 
-type TabId = "code" | "output" | "plots" | "files" | "content" | "final";
+type TabId = "code" | "output" | "plots" | "files" | "document" | "content" | "final";
 
 interface TabSpec {
   id: TabId;
@@ -38,6 +40,7 @@ interface TabSpec {
     OutputTabComponent,
     PlotTabComponent,
     FilesTabComponent,
+    DocumentTabComponent,
     EntryContentTabComponent,
     FinalAnswerTabComponent,
   ],
@@ -91,6 +94,9 @@ interface TabSpec {
           @case ("files") {
             <sa-files-tab [files]="files()" />
           }
+          @case ("document") {
+            <sa-document-tab [entry]="entry()" />
+          }
           @case ("content") {
             <sa-entry-content-tab [entry]="entry()" />
           }
@@ -103,7 +109,7 @@ interface TabSpec {
       <sa-empty-state
         icon="paperclip"
         title="No artifact selected"
-        message="Click 'View artifacts' on a ledger entry to inspect its code, output, plots and files."
+        message="Click 'View artifacts' on a ledger entry to inspect its code, output, plots, files and what it read of the documents."
         [showCta]="false"
       />
     }
@@ -140,6 +146,11 @@ export class ArtifactsPanelComponent {
     ),
   );
 
+  /** True when the entry recorded something given to a model from the documents. */
+  readonly hasDocument = computed(
+    () => hasDocumentRecord(this.entry()) || this.entry()?.type === "document_lookup",
+  );
+
   readonly finalAnswer = computed(() => this.store.ledger()?.finalAnswer ?? "");
   readonly hasFinal = computed(() => {
     const ledger = this.store.ledger();
@@ -152,6 +163,7 @@ export class ArtifactsPanelComponent {
     { id: "output", label: "Output", icon: "terminal", show: this.hasOutput() },
     { id: "plots", label: "Plots", icon: "image", show: this.hasPlots() },
     { id: "files", label: "Files", icon: "file", show: this.hasFiles() },
+    { id: "document", label: "Document", icon: "file-text", show: this.hasDocument() },
     {
       id: "content",
       label: "Content",

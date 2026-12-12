@@ -11,7 +11,9 @@
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test src/agents/__tests__/clientAudit.test.ts src/agents/__tests__/computationGuard.test.ts src/agents/__tests__/subAgentLoop.test.ts src/export/__tests__/export.test.ts",
+    "test": "tsx --test src/agents/__tests__/clientAudit.test.ts src/agents/__tests__/computationGuard.test.ts src/agents/__tests__/subAgentLoop.test.ts src/agents/__tests__/documentTools.test.ts src/export/__tests__/export.test.ts src/export/__tests__/documents.test.ts src/python/__tests__/inputFiles.test.ts src/documents/__tests__/documents.test.ts src/storage/__tests__/storage.test.ts src/storage/__tests__/generatedFiles.test.ts",
+    "test:documents": "tsx --test src/documents/__tests__/documents.test.ts src/agents/__tests__/documentTools.test.ts src/export/__tests__/documents.test.ts src/python/__tests__/inputFiles.test.ts",
+    "test:storage": "tsx --test src/storage/__tests__/storage.test.ts src/storage/__tests__/generatedFiles.test.ts",
     "test:audit": "tsx --test src/agents/__tests__/clientAudit.test.ts"
   },
   "engines": {
@@ -25,6 +27,7 @@
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
     "katex": "^0.18.7",
+    "lru-cache": "^11.5.3",
     "marked": "^18.0.12",
     "mongodb": "^7.2.0",
     "openai": "^6.37.0",

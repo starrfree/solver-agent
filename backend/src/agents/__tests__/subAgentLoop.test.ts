@@ -34,7 +34,12 @@ import {
 } from "../llmClient";
 import { openai } from "../openaiClient";
 import { runStepVerificationAgent } from "../stepVerificationAgent";
-import { runComputationSubAgent } from "../symbolicAgent";
+import {
+  mergeArtifacts,
+  runComputationSubAgent,
+  selectReportedRun,
+  type ExecutedRun,
+} from "../symbolicAgent";
 
 // -------------------------------------------------------------------------
 // No-live-network guard + scripted transport mocks.
@@ -497,11 +502,11 @@ test("computation on Gemini uses manual state: full history re-sent each turn wi
 // Restart-on-miss for OpenAI server-side chaining.
 //
 // The chained path is exercised through a reasoningRole that the
-// matrix still routes to OpenAI. If reference_seeker ever leaves OpenAI,
+// matrix still routes to OpenAI. If document_reader ever leaves OpenAI,
 // pick any other OpenAI-routed role here.
 // -------------------------------------------------------------------------
 
-const OPENAI_ROLE = "reference_seeker" as const;
+const OPENAI_ROLE = "document_reader" as const;
 
 function computationOnOpenAi() {
   assert.equal(
@@ -591,4 +596,50 @@ test("chained sub-agent loop: unrelated errors still propagate immediately", asy
   } finally {
     h.restore();
   }
+});
+
+// -------------------------------------------------------------------------
+// Artifacts and reported code across several run_python calls.
+//
+// Each run_python call executes in a fresh sandbox directory. A plot made in
+// one run must survive a later sanity-check run, and the code shown on the
+// ledger entry must come from the same run as the stdout next to it.
+// -------------------------------------------------------------------------
+
+function artifact(name: string, bytes: string): any {
+  return { name, mimeType: "image/png", size: bytes.length, data: Buffer.from(bytes) };
+}
+
+function run(code: string, stdout: string): ExecutedRun {
+  return { code, stdout, stderr: "", durationMs: 1 };
+}
+
+test("mergeArtifacts keeps files from earlier runs", () => {
+  const afterPlot = mergeArtifacts([], [artifact("plot.png", "p"), artifact("figure-1.png", "f")]);
+  const afterCheck = mergeArtifacts(afterPlot, []);
+  assert.deepEqual(afterCheck.map((a) => a.name), ["plot.png", "figure-1.png"]);
+});
+
+test("mergeArtifacts: a later file with the same name replaces the earlier one", () => {
+  const merged = mergeArtifacts(
+    [artifact("figure-1.png", "old"), artifact("data.csv", "d")],
+    [artifact("figure-1.png", "new")],
+  );
+  assert.deepEqual(merged.map((a) => a.name), ["data.csv", "figure-1.png"]);
+  assert.equal(merged[1].data.toString(), "new");
+});
+
+test("selectReportedRun picks the run of the script the model reported", () => {
+  const plotScript = "import matplotlib\nplt.savefig('plot.png')  \n";
+  const runs = [run(plotScript, "drifts: 1e-11"), run("print(1)", "1")];
+  const picked = selectReportedRun(runs, "import matplotlib\nplt.savefig('plot.png')");
+  assert.equal(picked?.code, plotScript);
+  assert.equal(picked?.stdout, "drifts: 1e-11");
+});
+
+test("selectReportedRun falls back to the latest run when the reported code never ran", () => {
+  const runs = [run("a = 1", "first"), run("print(1)", "1")];
+  assert.equal(selectReportedRun(runs, "never executed")?.stdout, "1");
+  assert.equal(selectReportedRun(runs, "")?.stdout, "1");
+  assert.equal(selectReportedRun([], "anything"), undefined);
 });

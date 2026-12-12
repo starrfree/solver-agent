@@ -4,7 +4,10 @@ import pinoHttp from "pino-http";
 
 import { env } from "./config/env";
 import { connectMongo, disconnectMongo } from "./db/mongo";
+import { startDocumentSweep } from "./documents/sweep";
+import conversationDocumentsRouter from "./routes/conversationDocuments";
 import conversationsRouter from "./routes/conversations";
+import documentsRouter from "./routes/documents";
 import exportRouter from "./routes/export";
 import filesRouter from "./routes/files";
 import healthRouter from "./routes/health";
@@ -12,13 +15,21 @@ import ledgerRouter from "./routes/ledger";
 import messagesRouter from "./routes/messages";
 import sideTalkRouter from "./routes/sideTalk";
 import streamRouter from "./routes/stream";
+import { bindConfiguredFileStore } from "./storage/binding";
+import { warnAboutFilesLeftInDatabase } from "./storage/legacy";
+import { initBlobStore, StorageConfigError } from "./storage";
 import { drainSolverRuns, recoverInterruptedRuns } from "./services/solverOrchestrator";
 import { HttpError } from "./util/errors";
 import { logger } from "./util/logger";
 
 async function main(): Promise<void> {
+  await initBlobStore();
   await connectMongo();
+  // Before anything reads or deletes a file: the store must be this database's.
+  await bindConfiguredFileStore();
+  await warnAboutFilesLeftInDatabase();
   await recoverInterruptedRuns();
+  startDocumentSweep();
 
   const app = express();
   app.disable("x-powered-by");
@@ -46,11 +57,14 @@ async function main(): Promise<void> {
   );
 
   app.use("/api/health", healthRouter);
+  // Uploads waiting for the message they go with.
+  app.use("/api/documents", documentsRouter);
   app.use("/api/conversations", conversationsRouter);
   app.use("/api/conversations/:id/messages", messagesRouter);
   app.use("/api/conversations/:id/side-talk", sideTalkRouter);
   app.use("/api/conversations/:id/ledger", ledgerRouter);
   app.use("/api/conversations/:id/files", filesRouter);
+  app.use("/api/conversations/:id/documents", conversationDocumentsRouter);
   app.use("/api/conversations/:id/export", exportRouter);
   app.use("/api/conversations/:id/stream", streamRouter);
 
@@ -108,6 +122,11 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  logger.fatal({ err }, "Failed to bootstrap server");
+  if (err instanceof StorageConfigError) {
+    // eslint-disable-next-line no-console
+    console.error(err.message);
+  } else {
+    logger.fatal({ err }, "Failed to bootstrap server");
+  }
   process.exit(1);
 });

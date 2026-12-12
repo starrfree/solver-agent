@@ -20,6 +20,8 @@ export interface AppendMessageInput {
   role: ConversationRole;
   content: string;
   relatedEntries?: string[];
+  /** Documents attached with this message. */
+  documentIds?: string[];
 }
 
 export const conversationRepo = {
@@ -104,6 +106,7 @@ export const conversationRepo = {
       role: input.role,
       content: input.content,
       relatedEntries: input.relatedEntries ?? [],
+      ...(input.documentIds?.length ? { documentIds: input.documentIds } : {}),
       createdAt: new Date(),
     };
     await collections.conversationMessages().insertOne(message);

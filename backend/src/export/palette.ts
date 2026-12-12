@@ -17,6 +17,8 @@ export const TYPE_COLOR_HEX: Record<LedgerEntryType, string> = {
   numerical_computation: "#167D4F",
   cy_analyst_computation: "#0891B2",
   reference_lookup: "#5B6275",
+  document_read: "#6B7A1E",
+  document_lookup: "#8E5B3A",
   verification: "#B3811A",
   correction: "#C52941",
   final_answer: "#C46F1A",

@@ -473,6 +473,216 @@ export const subAgentSeekReferencesTool: FunctionTool = fn(
   },
 );
 
+// --- Attached documents ---------------------------------------------------
+//
+// Offered only when the conversation has documents. The content of a document
+// reaches a model through these tools alone, and each call is recorded on the
+// ledger.
+
+const DOCUMENT_ID_DESCRIPTION =
+  "Id of an attached document, as shown in brackets in the 'Attached documents' list (e.g. doc_ab12cd34ef56).";
+
+function readDocumentSchema(sideEffects: string): FunctionTool {
+  return fn(
+    "read_document",
+    [
+      "Read the extracted text of pages of an attached PDF or text document. Pages are returned whole, in order, up to a size limit; when the range does not fit, the output says at which page to continue.",
+      "The text of a PDF is extracted automatically: formulas, tables and figures often come out garbled or missing. Whenever a formula, a number in a table or a figure matters, look at the page itself with view_document_page — the page image is the reference, the extracted text is not.",
+      "Use the table of contents in the 'Attached documents' list to choose pages; read what you need rather than the whole document.",
+      sideEffects,
+    ].join(" "),
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["documentId", "fromPage", "toPage", "purpose"],
+      properties: {
+        documentId: { type: "string", description: DOCUMENT_ID_DESCRIPTION },
+        fromPage: {
+          type: "integer",
+          description: "First page to read (pages are numbered from 1).",
+        },
+        toPage: {
+          type: "integer",
+          description: "Last page to read, inclusive. Equal to fromPage to read a single page.",
+        },
+        purpose: {
+          type: "string",
+          description:
+            "One-line reason for this read, shown to the user next to it. Example: 'find the statement of Theorem 3.2'.",
+        },
+      },
+    },
+  );
+}
+
+function viewDocumentPageSchema(sideEffects: string): FunctionTool {
+  return fn(
+    "view_document_page",
+    [
+      "Look at one page of an attached PDF, or at an attached image (page 1), as a picture. The picture arrives on the next turn as an input_image content part — you can see it.",
+      "Use it for anything the extracted text renders poorly: formulas, tables, figures, diagrams, scanned pages, handwriting. One page per call.",
+      sideEffects,
+    ].join(" "),
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["documentId", "page", "purpose"],
+      properties: {
+        documentId: { type: "string", description: DOCUMENT_ID_DESCRIPTION },
+        page: {
+          type: "integer",
+          description: "Page to view (numbered from 1). Always 1 for an image document.",
+        },
+        purpose: {
+          type: "string",
+          description:
+            "One-line reason for viewing this page. Example: 'check equation (14) against the extracted text'.",
+        },
+      },
+    },
+  );
+}
+
+const SOLVER_READ_SIDE_EFFECTS =
+  "Side effects: persists a 'document_read' ledger entry recording exactly which pages you were given; its id is returned. List that id in dependsOn of every step that relies on what you read.";
+
+const SUB_AGENT_READ_SIDE_EFFECTS =
+  "Every call is recorded with the outcome of your work, so the user can see exactly which pages you were given.";
+
+export const readDocumentTool: FunctionTool = readDocumentSchema(SOLVER_READ_SIDE_EFFECTS);
+export const viewDocumentPageTool: FunctionTool = viewDocumentPageSchema(
+  SOLVER_READ_SIDE_EFFECTS,
+);
+export const subAgentReadDocumentTool: FunctionTool = readDocumentSchema(
+  SUB_AGENT_READ_SIDE_EFFECTS,
+);
+export const subAgentViewDocumentPageTool: FunctionTool = viewDocumentPageSchema(
+  SUB_AGENT_READ_SIDE_EFFECTS,
+);
+
+const CONSULT_DOCUMENTS_INTRO =
+  "Delegate a lookup in the attached documents to the Document Reader sub-agent. It searches the documents, reads the relevant pages (text and page images) and reports what it found as findings, each with the document, the page and a verbatim quote; the platform checks every quote against the page and marks it verified or not. It returns an explicit 'not found' when the documents do not contain what was asked.";
+
+export const consultDocumentsTool: FunctionTool = fn(
+  "consult_documents",
+  [
+    CONSULT_DOCUMENTS_INTRO,
+    "Use it to locate something in long documents (where a quantity is defined, which theorem covers a case, what value a table gives) without reading them yourself. Read the pages yourself with read_document / view_document_page when you need the full argument rather than a located statement.",
+    "The sub-agent is stateless: phrase the task as a fully self-contained natural-language instruction stating exactly what to look for. It only reports what the documents say; it does not solve the problem.",
+    "Side effects: persists a 'document_lookup' ledger entry with the findings and every page the sub-agent was given. List this entry's id in dependsOn of steps that rely on the findings.",
+  ].join(" "),
+  {
+    type: "object",
+    additionalProperties: false,
+    required: ["task", "dependsOn"],
+    properties: {
+      task: {
+        type: "string",
+        description:
+          "Fully self-contained natural-language lookup instruction. Example: 'In the attached lecture notes, find the definition of the regulator R_K and the exact statement of the bound relating it to the discriminant, with the hypotheses.'",
+      },
+      dependsOn: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "Ids of ledger entries that supply context for this lookup (assumptions or derivations that motivated it).",
+      },
+    },
+  },
+);
+
+export const subAgentConsultDocumentsTool: FunctionTool = fn(
+  "consult_documents",
+  [
+    CONSULT_DOCUMENTS_INTRO,
+    "Use it to check independently what the attached documents say. The sub-agent is stateless and has no access to the ledger — phrase the task as a fully self-contained natural-language lookup instruction.",
+  ].join(" "),
+  {
+    type: "object",
+    additionalProperties: false,
+    required: ["task"],
+    properties: {
+      task: {
+        type: "string",
+        description:
+          "Fully self-contained natural-language lookup instruction (e.g. 'Find the exact statement of Lemma 2.4 in the attached paper, with its hypotheses').",
+      },
+    },
+  },
+);
+
+export const searchDocumentsTool: FunctionTool = fn(
+  "search_documents",
+  [
+    "Search the extracted text of the attached documents for pages matching a query. This is a plain keyword search (it ranks pages by the words they share with the query; it does not understand meaning), so use the words the document itself is likely to use and try several phrasings.",
+    "Returns the best-matching pages with a short excerpt of each. An excerpt is a pointer, not evidence: read the page with read_document before reporting anything from it.",
+    "Scanned pages and formulas are poorly covered by the extracted text; if a search finds nothing, browse with the table of contents and view_document_page.",
+  ].join(" "),
+  {
+    type: "object",
+    additionalProperties: false,
+    required: ["query", "documentIds"],
+    properties: {
+      query: {
+        type: "string",
+        description: "Words to look for. Example: 'regulator discriminant lower bound'.",
+      },
+      documentIds: {
+        type: "array",
+        items: { type: "string" },
+        description:
+          "Ids of the documents to search. Empty array to search every attached document.",
+      },
+    },
+  },
+);
+
+/** The Document Reader's own tools. */
+export const documentReaderTools: FunctionTool[] = [
+  searchDocumentsTool,
+  subAgentReadDocumentTool,
+  subAgentViewDocumentPageTool,
+];
+
+/**
+ * The same compute tool with one more parameter, `inputDocumentIds`, which
+ * places attached files in the sandbox for the code to load.
+ */
+function withInputDocuments(tool: FunctionTool): FunctionTool {
+  const parameters = tool.parameters as {
+    required: string[];
+    properties: Record<string, unknown>;
+  };
+  return {
+    ...tool,
+    description: `${tool.description ?? ""} Attached data files (and text files) can be given to the code: list their ids in inputDocumentIds and they are placed, read-only, in the sandbox; the sub-agent is told their file names. This is the only way to use a data file — never retype its content into the task.`,
+    parameters: {
+      ...parameters,
+      required: [...parameters.required, "inputDocumentIds"],
+      properties: {
+        ...parameters.properties,
+        inputDocumentIds: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Ids of attached data or text documents the code needs as files. Empty array when none.",
+        },
+      },
+    },
+  };
+}
+
+const COMPUTE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "symbolic_compute",
+  "numerical_compute",
+  "cy_analyst_compute",
+]);
+
+/** Gives every compute tool of a list its `inputDocumentIds` parameter. */
+function withInputDocumentsOnComputeTools(tools: FunctionTool[]): FunctionTool[] {
+  return tools.map((t) => (COMPUTE_TOOL_NAMES.has(t.name) ? withInputDocuments(t) : t));
+}
+
 // --- Bundles -------------------------------------------------------------
 
 const baseMainSolverTools: FunctionTool[] = [
@@ -490,6 +700,8 @@ const baseMainSolverTools: FunctionTool[] = [
 export interface ToolFlags {
   cyAnalyst?: boolean;
   referenceSeeker?: boolean;
+  /** The conversation has attached documents: offer the document tools. */
+  documents?: boolean;
 }
 
 /**
@@ -509,6 +721,12 @@ export function buildMainSolverTools(flags: ToolFlags = {}): FunctionTool[] {
     // Insert after the compute tools (base or CY-extended), before verify_step.
     const idx = tools.indexOf(verifyStepTool);
     tools.splice(idx, 0, seekReferencesTool);
+  }
+  if (flags.documents) {
+    // After the compute and lookup tools, before verify_step.
+    const idx = tools.indexOf(verifyStepTool);
+    tools.splice(idx, 0, readDocumentTool, viewDocumentPageTool, consultDocumentsTool);
+    return withInputDocumentsOnComputeTools(tools);
   }
   return tools;
 }
@@ -539,6 +757,17 @@ export function buildVerificationSubAgentTools(flags: ToolFlags = {}): FunctionT
     // Insert after the compute tools, before fetch_artifact_file.
     const idx = tools.indexOf(fetchArtifactFileTool);
     tools.splice(idx, 0, subAgentSeekReferencesTool);
+  }
+  if (flags.documents) {
+    const idx = tools.indexOf(fetchArtifactFileTool);
+    tools.splice(
+      idx,
+      0,
+      subAgentReadDocumentTool,
+      subAgentViewDocumentPageTool,
+      subAgentConsultDocumentsTool,
+    );
+    return withInputDocumentsOnComputeTools(tools);
   }
   return tools;
 }
@@ -635,6 +864,64 @@ export const referenceSeekerResultSchema = {
         type: "string",
         description:
           "One-line human-readable summary of the lookup outcome (what was sought and whether/where it was found).",
+      },
+      error: {
+        type: ["string", "null"],
+        description: "Error message when status is 'error'; null otherwise.",
+      },
+    },
+  },
+  strict: true,
+} as const;
+
+export const documentReaderResultSchema = {
+  name: "document_reader_result",
+  schema: {
+    type: "object",
+    additionalProperties: false,
+    required: ["status", "found", "summary", "findings", "error"],
+    properties: {
+      status: {
+        type: "string",
+        enum: ["success", "error"],
+        description:
+          "'success' whenever the lookup itself completed — whether or not anything was found. 'error' only when the documents could not be consulted at all.",
+      },
+      found: {
+        type: "boolean",
+        description: "Whether the documents contain what was asked for.",
+      },
+      summary: {
+        type: "string",
+        description:
+          "Answer to the lookup in a few sentences, relying only on the findings below. When nothing was found: say so explicitly and list what was searched and read.",
+      },
+      findings: {
+        type: "array",
+        description:
+          "One item per passage that supports the answer. Empty when nothing was found.",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["documentId", "page", "quote", "comment"],
+          properties: {
+            documentId: { type: "string", description: "Id of the document quoted." },
+            page: {
+              type: "integer",
+              description: "Page the quote is on (the page where it starts).",
+            },
+            quote: {
+              type: "string",
+              description:
+                "Text copied character for character from the extracted text of that page, as returned by read_document: do not correct, complete or reformat it. It is checked automatically against the page. Leave empty when the passage was only seen on a page image (a formula, a figure, a scan).",
+            },
+            comment: {
+              type: "string",
+              description:
+                "What this passage establishes for the lookup. For a passage seen on a page image, transcribe here what the image shows and say that it comes from the image.",
+            },
+          },
+        },
       },
       error: {
         type: ["string", "null"],

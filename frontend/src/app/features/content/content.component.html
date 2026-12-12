@@ -37,6 +37,20 @@
             <sa-icon name="waypoints" [size]="14" />
             <span>Graph</span>
           </button>
+          @if (documents().length > 0) {
+            <button
+              type="button"
+              class="reasoning-btn"
+              [class.active]="documentsOpen()"
+              [attr.aria-pressed]="documentsOpen()"
+              (click)="toggleDocuments()"
+              title="The attached documents, and what the models read of them"
+            >
+              <sa-icon name="files" [size]="14" />
+              <span>Documents</span>
+              <span class="btn-count">{{ documents().length }}</span>
+            </button>
+          }
           <button
             type="button"
             class="reasoning-btn"
@@ -150,6 +164,8 @@
         (selectEntry)="onGraphSelect($event)"
         (openArtifacts)="onSelectEntry($event)"
       />
+    } @else if (documentsOpen()) {
+      <sa-documents-view (jumpToEntry)="onDocumentEntry($event)" />
     } @else {
       <div class="body-row" [class.with-side]="sideTalkOpen()">
         <div class="main-col">
@@ -178,7 +194,9 @@
                   @if (item.kind === "message") {
                     <sa-chat-message
                       [message]="item.message"
+                      [documents]="item.documents"
                       (fork)="onForkMessage(item.message)"
+                      (openDocument)="onOpenDocument($event)"
                     />
                   } @else {
                     <sa-ledger-entry-card

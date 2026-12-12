@@ -4,8 +4,8 @@ import type {
 } from "openai/resources/responses/responses";
 
 import { env } from "../config/env";
-import { ReasoningSpeed } from "../db/types";
-import { runPython, RunnerArtifact } from "../python/runner";
+import { DocumentAccess, ReasoningSpeed } from "../db/types";
+import { runPython, RunnerArtifact, RunnerInputFile } from "../python/runner";
 import { TimeoutError } from "../util/errors";
 import { logger } from "../util/logger";
 import {
@@ -37,6 +37,23 @@ export interface ComputationResult {
   durationMs?: number;
   /** OpenAI response IDs the sub-agent produced. */
   openaiResponseIds: string[];
+  /**
+   * What the sub-agent was given from the attached documents. Only the
+   * Document Reader sets it; saved on the ledger entry.
+   */
+  documentAccesses?: DocumentAccess[];
+  /** More fields for the `details` of the ledger entry (the Reader's findings). */
+  extraDetails?: Record<string, unknown>;
+}
+
+/**
+ * Attached files placed in the sandbox for a computation (see
+ * `documents/inputFiles.ts`).
+ */
+export interface ComputationInputs {
+  files: RunnerInputFile[];
+  /** Paragraph added to the task: the file names and how to open them. */
+  note: string;
 }
 
 interface RunPythonArgs {
@@ -52,6 +69,8 @@ interface RunSymbolicAgentInput {
   reasoningSpeed: ReasoningSpeed;
   /** Optional abort signal forwarded from the orchestrator. */
   signal?: AbortSignal;
+  /** Attached files the code may load. */
+  inputs?: ComputationInputs;
 }
 
 const SYMBOLIC_OUTPUT_FORMAT = computationSubAgentResultSchema;
@@ -66,6 +85,7 @@ export async function runSymbolicAgent(
     context: input.context,
     reasoningSpeed: input.reasoningSpeed,
     ...(input.signal ? { signal: input.signal } : {}),
+    ...(input.inputs ? { inputs: input.inputs } : {}),
   });
 }
 
@@ -76,6 +96,8 @@ interface RunComputationSubAgentOptions {
   context?: string;
   reasoningSpeed: ReasoningSpeed;
   signal?: AbortSignal;
+  /** Attached files placed in the sandbox of every run_python call. */
+  inputs?: ComputationInputs;
   /**
    * Override for the per-run_python wall-clock cap. When omitted the runner
    * falls back to env.PYTHON_TIMEOUT_MS (halved in 'fast' mode). The numerical
@@ -93,9 +115,12 @@ interface RunComputationSubAgentOptions {
 export async function runComputationSubAgent(
   options: RunComputationSubAgentOptions,
 ): Promise<ComputationResult> {
-  const initialMessage = options.context
+  const taskMessage = options.context
     ? `Task:\n${options.task}\n\nContext (ledger entries this depends on):\n${options.context}`
     : `Task:\n${options.task}`;
+  const initialMessage = options.inputs
+    ? `${taskMessage}\n\n${options.inputs.note}`
+    : taskMessage;
 
   const reasoningRole: ReasoningRole = options.reasoningRole ?? "computation";
 
@@ -114,13 +139,10 @@ export async function runComputationSubAgent(
   let restarts = 0;
   let turn = 0;
 
-  // Per-sub-agent rolling state (last successful run captured here).
-  const aggregate = {
-    stdout: "",
-    stderr: "",
-    artifacts: [] as RunnerArtifact[],
-    durationMs: undefined as number | undefined,
-    code: "",
+  const aggregate: AggregateState = {
+    runs: [],
+    artifacts: [],
+    lastAttemptedCode: "",
     timeouts: 0,
   };
 
@@ -189,16 +211,17 @@ export async function runComputationSubAgent(
     if (calls.length === 0) {
       const final = findFinalMessage(response);
       const parsed = parseStructuredOutput(final ? extractAssistantText(final) : "");
+      const run = selectReportedRun(aggregate.runs, parsed.code);
       return {
         status: parsed.status,
         result: parsed.result,
         summary: parsed.summary,
-        code: parsed.code || aggregate.code,
+        code: run?.code ?? (parsed.code || aggregate.lastAttemptedCode),
         error: parsed.error,
-        stdout: aggregate.stdout,
-        stderr: aggregate.stderr,
+        stdout: run?.stdout ?? "",
+        stderr: run?.stderr ?? "",
         artifacts: aggregate.artifacts,
-        ...(aggregate.durationMs !== undefined ? { durationMs: aggregate.durationMs } : {}),
+        ...(run ? { durationMs: run.durationMs } : {}),
         openaiResponseIds,
       };
     }
@@ -210,6 +233,7 @@ export async function runComputationSubAgent(
         aggregate,
         options.reasoningSpeed,
         options.pythonTimeoutMs,
+        options.inputs?.files,
       );
       followUp.push(toFunctionCallOutput(call.call_id, out));
     }
@@ -225,26 +249,80 @@ export async function runComputationSubAgent(
     "Computation sub-agent exhausted max turns without producing a verdict",
   );
 
+  const lastRun = aggregate.runs[aggregate.runs.length - 1];
   return {
     status: "error",
     result: "",
     summary: "Sub-agent exhausted its turn budget.",
-    code: aggregate.code,
+    code: lastRun?.code ?? aggregate.lastAttemptedCode,
     error: `Sub-agent exceeded ${env.SUB_AGENT_MAX_TURNS} turns without producing a final answer.`,
-    stdout: aggregate.stdout,
-    stderr: aggregate.stderr,
+    stdout: lastRun?.stdout ?? "",
+    stderr: lastRun?.stderr ?? "",
     artifacts: aggregate.artifacts,
     openaiResponseIds,
   };
 }
 
-interface AggregateState {
+/** One run_python call that ran to completion (did not time out). */
+export interface ExecutedRun {
+  code: string;
   stdout: string;
   stderr: string;
+  durationMs: number;
+}
+
+interface AggregateState {
+  runs: ExecutedRun[];
+  /**
+   * Files from every successful run, merged by name. Each run_python call
+   * executes in a fresh sandbox directory, so a file is only reported if we
+   * keep it here — a later sanity-check run must not discard an earlier plot.
+   */
   artifacts: RunnerArtifact[];
-  durationMs?: number;
-  code: string;
+  /** Code of the most recent run_python call, including one that timed out. */
+  lastAttemptedCode: string;
   timeouts: number;
+}
+
+/**
+ * Pick the run whose stdout / stderr should be shown next to the code: the
+ * latest run of the script the model reported in its structured output, or
+ * the latest run overall when that script never ran verbatim. Code and output
+ * therefore always come from the same execution. Exported so the selection is
+ * unit-testable.
+ */
+export function selectReportedRun(
+  runs: ExecutedRun[],
+  reportedCode: string,
+): ExecutedRun | undefined {
+  const target = normalizeCode(reportedCode);
+  if (target) {
+    for (let i = runs.length - 1; i >= 0; i -= 1) {
+      const run = runs[i];
+      if (run && normalizeCode(run.code) === target) return run;
+    }
+  }
+  return runs[runs.length - 1];
+}
+
+function normalizeCode(code: string): string {
+  return code
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .join("\n")
+    .trim();
+}
+
+/**
+ * A later file with the same name replaces the earlier one. Exported so the
+ * merge is unit-testable.
+ */
+export function mergeArtifacts(
+  existing: RunnerArtifact[],
+  incoming: RunnerArtifact[],
+): RunnerArtifact[] {
+  const incomingNames = new Set(incoming.map((a) => a.name));
+  return [...existing.filter((a) => !incomingNames.has(a.name)), ...incoming];
 }
 
 async function dispatchSubAgentTool(
@@ -252,6 +330,7 @@ async function dispatchSubAgentTool(
   state: AggregateState,
   reasoningSpeed: ReasoningSpeed,
   pythonTimeoutMs?: number,
+  inputFiles?: RunnerInputFile[],
 ): Promise<string> {
   if (call.name !== "run_python") {
     return JSON.stringify({
@@ -273,18 +352,27 @@ async function dispatchSubAgentTool(
     return JSON.stringify({ ok: false, error: "Field 'code' is required." });
   }
 
-  state.code = args.code;
+  state.lastAttemptedCode = args.code;
   try {
     const baseTimeoutMs = pythonTimeoutMs ?? env.PYTHON_TIMEOUT_MS;
     const timeoutMs =
       reasoningSpeed === "fast"
         ? Math.max(1, Math.floor(baseTimeoutMs / 2))
         : Math.max(1, Math.floor(baseTimeoutMs));
-    const r = await runPython({ code: args.code, timeoutMs });
-    state.stdout = r.stdout;
-    state.stderr = r.stderr;
-    state.artifacts = r.artifacts;
-    state.durationMs = r.durationMs;
+    const r = await runPython({
+      code: args.code,
+      timeoutMs,
+      ...(inputFiles && inputFiles.length > 0 ? { inputFiles } : {}),
+    });
+    state.runs.push({
+      code: args.code,
+      stdout: r.stdout,
+      stderr: r.stderr,
+      durationMs: r.durationMs,
+    });
+    if (r.exitCode === 0) {
+      state.artifacts = mergeArtifacts(state.artifacts, r.artifacts);
+    }
     return JSON.stringify({
       ok: true,
       exitCode: r.exitCode,

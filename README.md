@@ -18,6 +18,7 @@ The project is a TypeScript monorepo: an Express + MongoDB backend that orchestr
 - [How it works](#how-it-works)
   - [The agents](#the-agents)
   - [The ledger](#the-ledger)
+  - [Attached documents](#attached-documents)
   - [Guard rails enforced in code](#guard-rails-enforced-in-code)
   - [Reasoning speed and optional tools](#reasoning-speed-and-optional-tools)
 - [Features](#features)
@@ -38,6 +39,9 @@ The project is a TypeScript monorepo: an Express + MongoDB backend that orchestr
   - [11. Verify the installation](#11-verify-the-installation)
   - [Everyday use, stopping and updating](#everyday-use-stopping-and-updating)
 - [Configuration reference](#configuration-reference)
+- [File storage](#file-storage)
+  - [What is stored where](#what-is-stored-where)
+  - [Moving the files of an earlier version out of MongoDB](#moving-the-files-of-an-earlier-version-out-of-mongodb)
 - [Using Solver Agent](#using-solver-agent)
   - [From the web UI](#from-the-web-ui)
   - [Exporting a session](#exporting-a-session)
@@ -104,12 +108,13 @@ Computation sub-agents run their scripts in a **Sandbox**: a one-shot Python sub
 
 | Agent                             | Role in the pipeline                                                                                                                                                                                                                                                                     | Tools it can call                                                                                                                                                                                                                         | Source                                                         |
 | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| **Main solver**                   | Coordinating agent. Interprets the problem, plans, writes prose derivations to the ledger, delegates every computation, requests verification, and submits the final answer. Manual-state Responses loop, so the ledger, the conversation and the model history stay in sync in MongoDB. | `ledger_append_entry`, `ledger_supersede_entry`, `symbolic_compute`, `numerical_compute`, `verify_step`, `verify_full_solution`, `fetch_artifact_file`, `submit_final_answer`, plus `cy_analyst_compute` / `seek_references` when enabled | `backend/src/agents/mainSolverAgent.ts`                        |
+| **Main solver**                   | Coordinating agent. Interprets the problem, plans, writes prose derivations to the ledger, delegates every computation, requests verification, and submits the final answer. Manual-state Responses loop, so the ledger, the conversation and the model history stay in sync in MongoDB. | `ledger_append_entry`, `ledger_supersede_entry`, `symbolic_compute`, `numerical_compute`, `verify_step`, `verify_full_solution`, `fetch_artifact_file`, `submit_final_answer`, plus `cy_analyst_compute` / `seek_references` when enabled and `read_document` / `view_document_page` / `consult_documents` when documents are attached | `backend/src/agents/mainSolverAgent.ts`                        |
 | **Symbolic**                      | Exact computer algebra. Writes, runs and debugs Python (sympy by default) and can shell out to `wolframscript` for hard closed forms. Returns a structured `{status, result, code, error}` verdict.                                                                                      | `run_python`                                                                                                                                                                                                                              | `agents/symbolicAgent.ts`                                      |
 | **Numerical**                     | Evaluation, simulation, random-substitution identity checks, Monte Carlo, brute-force search and plots (numpy / scipy / matplotlib). Can compile and run C++(`g++ -O3`) for heavy combinatorics and gets a larger timeout budget.                                                        | `run_python`                                                                                                                                                                                                                              | `agents/numericalAgent.ts`                                     |
 | **Calabi-Yau Analyst** *(opt-in)* | Toric / Calabi-Yau geometry on top of [CYTools](https://cy.tools): reflexive polytopes, triangulations, Hodge numbers, intersection numbers, Mori / Kähler cones, Kreuzer-Skarke lookups. Degrades to sympy / numpy when a CYTools feature is missing.                                   | `run_python`                                                                                                                                                                                                                              | `agents/cyAnalystAgent.ts`                                     |
-| **Reference Seeker** *(opt-in)*   | Literature and documentation search on the live web via OpenAI's hosted `web_search`. Reports findings with source URLs or an explicit "not found"; never invents references and never does mathematics.                                                                                 | hosted `web_search`                                                                                                                                                                                                                       | `agents/referenceSeekerAgent.ts`                               |
-| **Step verification**             | Adversarial reviewer of one ledger entry and its dependencies. Re-derives independently, probes edge cases and random substitutions, returns `accepted` / `rejected` with a justification and any counter-example.                                                                       | `symbolic_compute`, `numerical_compute`, `fetch_artifact_file` (+ `cy_analyst_compute`, `seek_references` when enabled)                                                                                                                   | `agents/stepVerificationAgent.ts`                              |
+| **Reference Seeker** *(opt-in)*   | Literature and documentation search on the live web via the provider's hosted web tools (OpenAI `web_search`, or Anthropic `web_search` + `web_fetch`). Reports findings with source URLs or an explicit "not found"; never invents references and never does mathematics.                                                                                 | hosted `web_search`                                                                                                                                                                                                                       | `agents/referenceSeekerAgent.ts`                               |
+| **Document Reader**               | Looks things up in the documents attached to the conversation, so that the solver does not have to read them whole. Searches their text, reads the pages that matter (as text or as images) and reports passages with the document, the page and a verbatim quote, or an explicit "not found". The server then looks for each quote on the page cited. Offered only when the conversation has documents; never does mathematics. | `search_documents`, `read_document`, `view_document_page` | `agents/documentReaderAgent.ts` |
+| **Step verification**             | Adversarial reviewer of one ledger entry and its dependencies. Re-derives independently, probes edge cases and random substitutions, returns `accepted` / `rejected` with a justification and any counter-example.                                                                       | `symbolic_compute`, `numerical_compute`, `fetch_artifact_file` (+ `cy_analyst_compute`, `seek_references` when enabled; `read_document`, `view_document_page`, `consult_documents` when documents are attached)                                                                                                                   | `agents/stepVerificationAgent.ts`                              |
 | **Full-solution verification**    | Audits the entire ledger from the problem statement to the candidate answer, following the `dependsOn` graph. Returns `verified` or `rejected` with a list of `{entryId, problem, requiredCorrection}` issues the solver must address.                                                   | same as step verification                                                                                                                                                                                                                 | `agents/fullVerificationAgent.ts`                              |
 | **Proof narrator**                | Generated on demand once a problem is solved: writes a readable walkthrough of the *successful* reasoning chain from the ledger. Read-only, no computation tools, so it cannot invent new results.                                                                                       | `fetch_artifact_file`                                                                                                                                                                                                                     | `agents/proofNarratorAgent.ts`, `services/narrativeService.ts` |
 | **Side-talk**                     | Answers your questions about the ongoing work without touching the ledger or the solver. Can pull full ledger entries and generated files into context, and optionally use web search. Stored in its own collection so it never leaks into the solver's input.                           | `get_ledger_entries`, `fetch_artifact_file`, optional hosted `web_search`                                                                                                                                                                 | `agents/sideTalkAgent.ts`                                      |
@@ -126,12 +131,12 @@ The ledger is a MongoDB collection of append-only entries attached to one conver
 
 | Field            | Meaning                                                                                                                                                                                               |
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `type`           | `assumption`, `derivation`, `result`, `symbolic_computation`, `numerical_computation`, `cy_analyst_computation`, `reference_lookup`, `verification`, `correction`, `final_answer`, `problem_followup` |
+| `type`           | `assumption`, `derivation`, `result`, `symbolic_computation`, `numerical_computation`, `cy_analyst_computation`, `reference_lookup`, `document_read`, `document_lookup`, `verification`, `correction`, `final_answer`, `problem_followup` |
 | `status`         | `pending`, `accepted`, `rejected`, or `superseded`                                                                                                                                                    |
 | `dependsOn`      | ids of the earlier entries this step relies on; this is the edge set of the proof graph                                                                                                               |
 | `content`        | `summary` (one line, shown on step cards), `details` (Markdown + LaTeX body), and for verification / final-answer entries `verdict`, `justification`, `finalAnswer`                                   |
-| `tool`           | who produced it: `main_solver`, `symbolic`, `numerical`, `cy_analyst`, `reference_seeker`, `step_verification`, `full_verification`, `ledger`, `user`                                                 |
-| `artifacts`      | generated `code`, captured `stdout` / `stderr`, `durationMs`, references to generated `files`, and the provider response ids that produced the entry                                                  |
+| `tool`           | who produced it: `main_solver`, `symbolic`, `numerical`, `cy_analyst`, `reference_seeker`, `document_reader`, `step_verification`, `full_verification`, `ledger`, `user` |
+| `artifacts`      | generated `code`, captured `stdout` / `stderr`, `durationMs`, references to generated `files`, the provider response ids that produced the entry, and what its agent was given from the attached documents (`documentAccesses`, `inputDocuments`) |
 | `reasoningSpeed` | the speed setting in force when the entry was produced (display only, never fed back to the model)                                                                                                    |
 
 
@@ -139,17 +144,45 @@ Rules the platform enforces:
 
 - Entries are never edited in place. The only allowed mutation is flipping `status` to `superseded` through `ledger_supersede_entry`, which requires a `correction` entry that references the bad one. The mutation is itself broadcast as a `ledger.entry.updated` event.
 - Computation tools (`symbolic_compute`, `numerical_compute`, `cy_analyst_compute`, `seek_references`) persist their own entries automatically, including the final code, output and files. The solver is told not to duplicate them.
-- Files produced by the sandbox live in a separate `generatedFiles` collection and are served at `/api/conversations/:id/files/:fileId`, so the ledger stays small and the browser (and the model, via `fetch_artifact_file`) can load them on demand.
+- Files produced by the sandbox are kept outside the ledger: their bytes in the [file store](#file-storage), one small record each in the `generatedFiles` collection. They are served at `/api/conversations/:id/files/:fileId`, so the ledger stays small and the browser (and the model, via `fetch_artifact_file`) can load them on demand.
 - User follow-up messages are appended as `problem_followup` entries by the platform, so the verifiers can see when the problem changed.
+- `document_read` and `document_lookup` entries are written by the platform only, when a model is given something from an attached document. The solver cannot append them itself, so it cannot claim to have read a page it was never given.
 
 The full data model lives in `backend/src/db/types.ts`.
+
+### Attached documents
+
+You can attach files to a problem, or to any follow-up: papers, notes, tables of data. They are not pasted into the models' context, where a few long papers would crowd out the work. A model is told which documents exist (name, kind, number of pages, table of contents, never the content) and gets their content only by calling a tool. Every such call is recorded on a ledger entry, with the pages concerned and a hash of exactly what was returned. **If no entry records a page, no model was given it.**
+
+| Kind | Accepted files | How a model gets at it |
+| ---- | -------------- | ---------------------- |
+| PDF | `.pdf` | Text of chosen pages (`read_document`), or a page as an image (`view_document_page`) for figures, formulas and scanned pages |
+| Text | `.txt`, `.md`, `.tex`, `.bib`, source code, ... | Text of chosen pages; the file is cut into pages of about 4,000 characters |
+| Image | `.png`, `.jpg` | The image itself (`view_document_page`) |
+| Data | `.csv`, `.tsv`, `.json`, `.npy`, `.npz`, `.dat` | Never read into a context. The solver lists the file in `inputDocumentIds` of a computation and the sandbox code finds it, read-only, in the directory named by `SOLVER_INPUTS_DIR` |
+
+Word files are not accepted (save them as PDF), and there is no OCR: a scanned PDF has no text to read or search, only pages to view.
+
+**One stored form.** When a file is uploaded, its text is extracted once, page by page, and stored. The models and the Documents view of the interface both read that stored text, so what you see for page 12 is, character for character, what a model that read page 12 received. The original file is identified by its SHA-256, and the record names the program and version that converted it.
+
+**What gets recorded.**
+
+- The Main solver reading pages or viewing a page: a `document_read` entry of its own, with the purpose the solver stated. Steps that rely on the passage list that entry in `dependsOn`, and the step verifier is then given the same pages.
+- A lookup delegated to the Document Reader (`consult_documents`): a `document_lookup` entry holding the task, the passages reported, and every search, page and image the Reader was given. For each reported quote the server, not a model, checks that it is on the page cited and marks it found or not found.
+- A verifier reading documents: recorded on its `verification` entry.
+- A data file given to a computation: recorded on the computation entry (`inputDocuments`: file name, size, hash). The model saw of it only what the code printed, which is in the entry's output.
+- Pages read by a sub-agent whose work was interrupted are recorded in a `document_read` entry marked unfinished.
+
+**Reviewing it.** The Documents view lists the documents of the conversation and, for each, which pages were given to a model, by which agent and in which entry; it shows the stored text and the page images. Entries that used a document have a Document tab in the artifacts panel with the exact text or image that was returned. The export contains the originals, the stored text and the viewed page images, so the same check can be made outside the application.
+
+**No size or count limit.** Files are kept on this machine, so neither the size of a file nor the number of documents is limited. A refused file (wrong type, empty, damaged PDF, missing PyMuPDF) is refused with the reason. Documents belong to one conversation and are deleted with it.
 
 ### Guard rails enforced in code
 
 Prompts ask nicely; the agent loop in `mainSolverAgent.ts` makes sure. Three invariants are enforced in code, so a model cannot talk its way around them:
 
-1. **Every computation must be interpreted.** After a successful `symbolic_compute` / `numerical_compute` / `cy_analyst_compute`, the loop blocks every tool call except `fetch_artifact_file` and a `ledger_append_entry` of type `result` whose `dependsOn` lists the computation. A raw number can never silently become part of the proof without the solver writing down what it means.
-2. **No answer without a fresh full verification.** `submit_final_answer` is rejected unless the most recent `verify_full_solution` returned `verified` *and* nothing solution-affecting (new computation, append, supersede, or a rejected step verification) happened since. The gate is re-seeded from the persisted ledger on resume, so pausing and restarting cannot bypass it.
+1. **Every computation must be interpreted.** After a successful `symbolic_compute` / `numerical_compute` / `cy_analyst_compute`, the loop blocks every tool call except `fetch_artifact_file`, reading an attached document (`read_document`, `view_document_page`), and a `ledger_append_entry` of type `result` whose `dependsOn` lists the computation. A raw number can never silently become part of the proof without the solver writing down what it means.
+2. **No answer without a fresh full verification.** `submit_final_answer` is rejected unless the most recent `verify_full_solution` returned `verified` *and* nothing solution-affecting (new computation, append, supersede, or a rejected step verification) happened since. Reading a document changes nothing in the solution and does not reset the verdict. The gate is re-seeded from the persisted ledger on resume, so pausing and restarting cannot bypass it.
 3. **Tool errors are data, not exceptions.** Python tracebacks, timeouts, provider rate limits and malformed arguments are returned to the model as the tool's output, so it can recover, retry a different approach or escalate (for example, switching from a timing-out symbolic integration to a numerical check). Only a user-initiated pause aborts a run.
 
 Additional protections: strict JSON-schema tool definitions (`additionalProperties: false`, every field required), per-run and per-sub-agent turn budgets (`AGENT_MAX_TURNS`, `SUB_AGENT_MAX_TURNS`), a timeout budget after which a sub-agent must return `status: "timeout"`, and a sandbox that scrubs the environment so scripts cannot read your API keys (`backend/_sandbox_smoke.ts` probes exactly that).
@@ -170,9 +203,10 @@ Both settings are stored on the conversation document and honoured when a run is
 - **Proof graph.** A dependency-graph view of the ledger (`dependsOn` edges laid out with ELK in a web worker), colour-coded by entry type, with the selected step highlighted and one-click access to its artifacts.
 - **Solution walkthrough.** Once a problem is solved you can generate a Proof Narrator write-up of the successful chain, rendered with Markdown, KaTeX and syntax-highlighted code.
 - **Side-talk.** Ask the model questions about the current work in a separate panel. It can load full ledger entries and generated files into context (each one is flagged in the answer so you can jump to it) and optionally use web search, and nothing it says reaches the solver.
+- **Attached documents.** Attach PDFs, text, images and data files to a problem or a follow-up. The models read them page by page through tools, a Document Reader sub-agent looks things up in long ones, data files are handed to the sandbox code, and the Documents view shows exactly which pages each agent was given. See [Attached documents](#attached-documents).
 - **Pause, resume, follow up.** Interrupt a run mid-turn (in-flight model calls are aborted), resume from the existing ledger, or send a follow-up message that re-activates the solver with new context. Runs interrupted by a server restart are detected on boot and parked in `paused` so nothing is lost.
-- **Fork.** Branch a conversation from any message or ledger entry into a new conversation that copies the ledger up to that point, so you can explore an alternative without losing the original.
-- **Shareable export.** One click downloads a zip with the complete record of a session: an offline HTML page of the conversation as the app shows it and a LaTeX source (header with models, enabled tools and system-prompt hashes; the prompts in order; every ledger entry with its code, output, figures and verdicts, rejected and superseded steps included), plus `ledger.json`, the generated artifacts and the code of every computation. Rendered from the database with no model call, so anyone can publish or audit exactly what happened. See [Exporting a session](#exporting-a-session).
+- **Fork.** Branch a conversation from any message or ledger entry into a new conversation that copies the ledger and the documents attached up to that point, so you can explore an alternative without losing the original.
+- **Shareable export.** One click downloads a zip with the complete record of a session: an offline HTML page of the conversation as the app shows it and a LaTeX source (header with models, enabled tools and system-prompt hashes; the prompts in order; every ledger entry with its code, output, figures and verdicts, rejected and superseded steps included), plus `ledger.json`, the generated artifacts, the code of every computation, and the attached documents with the text and page images the models were given. Rendered from the database with no model call, so anyone can publish or audit exactly what happened. See [Exporting a session](#exporting-a-session).
 - **Usage and cost tracking.** Every model call is recorded with token counts (cached input and reasoning tokens included) and priced from a per-model table; a live meter shows the running cost per conversation, with a per-role breakdown.
 - **Sandboxed computation** with sympy, numpy, scipy, matplotlib, optional C++ and Wolfram engines, and optional CYTools. Figures are captured automatically.
 - **Light / dark theme**, drafts preserved per conversation, Markdown + LaTeX everywhere, sanitized with DOMPurify.
@@ -185,7 +219,8 @@ Both settings are stored on the conversation document and honoured when a run is
 | Layer                  | Technology                                                                                                                                                        |
 | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Backend runtime        | Node.js ≥ 20, TypeScript 5, Express 5, `tsx` for dev / `tsc` for builds                                                                                           |
-| Persistence            | MongoDB 7 driver (conversations, messages, ledgers, ledger entries, generated files, side-talk, usage records)                                                    |
+| Persistence            | MongoDB 7 driver (conversations, messages, ledgers, ledger entries, the records of generated files and attached documents, side-talk, usage records)                         |
+| File storage           | A directory of the machine (`FILE_STORAGE_DIR`) for the bytes of attached documents and generated files                                                           |
 | LLM providers          | OpenAI Responses API (`openai` SDK), Anthropic Messages API (`@anthropic-ai/sdk`), Google Gemini API (`@google/genai`), HuggingFace Inference Router (OpenAI Chat Completions dialect) |
 | Validation and logging | `zod` for env and request schemas, `pino` / `pino-http` structured logs                                                                                           |
 | Session export         | `marked` (Markdown lexer / renderer), `katex` and `prismjs` (server-side math and code rendering for `report.html`), `archiver` (zip streaming)                     |
@@ -221,7 +256,7 @@ You will install five things, each explained in its own step below:
 | **Git**                                       | Downloads the source code (and later updates).                                                                                                        | 1    |
 | **Node.js** (version 20 or newer) and **npm** | Runs the backend and builds the frontend. npm comes with Node. Angular is installed automatically by npm in step 10; no separate install.             | 2    |
 | **Python** (version 3.11 or newer)            | The isolated environment in which the agents execute their sympy / numpy code.                                                                        | 3    |
-| **MongoDB**                                   | The database that holds conversations, ledgers and generated files. Either a free cloud database (recommended for a first install) or a local server. | 4    |
+| **MongoDB**                                   | The database that holds conversations and ledgers. Either a free cloud database (recommended for a first install) or a local server. Files (attached documents, plots) are not kept in it: on your own machine they go to a folder, see step 8. | 4    |
 | An **API key** from a language-model provider | The agents are language models hosted by OpenAI (default), Anthropic, Google or HuggingFace; the key lets the backend call them, billed to your account. | 5    |
 
 
@@ -393,7 +428,7 @@ Still inside `backend/`:
 ```bash
 python3 -m venv python/.venv
 python/.venv/bin/pip install --upgrade pip
-python/.venv/bin/pip install sympy numpy scipy matplotlib
+python/.venv/bin/pip install sympy numpy scipy matplotlib "pymupdf>=1.24,<2"
 ```
 
 *Native Windows (PowerShell):*
@@ -401,7 +436,7 @@ python/.venv/bin/pip install sympy numpy scipy matplotlib
 ```powershell
 python -m venv python\.venv
 python\.venv\Scripts\python.exe -m pip install --upgrade pip
-python\.venv\Scripts\python.exe -m pip install sympy numpy scipy matplotlib
+python\.venv\Scripts\python.exe -m pip install sympy numpy scipy matplotlib "pymupdf>=1.24,<2"
 ```
 
 You do not need to "activate" the environment; the backend calls the interpreter by its full path. Print that path now and keep it for the next step:
@@ -414,10 +449,10 @@ echo "$(pwd)/python/.venv/bin/python"          # macOS / Linux
 Check that the libraries import correctly:
 
 ```bash
-python/.venv/bin/python -c "import sympy, numpy, scipy, matplotlib; print('sandbox ok')"
+python/.venv/bin/python -c "import sympy, numpy, scipy, matplotlib, pymupdf; print('sandbox ok')"
 ```
 
-`backend/python/requirements.txt` lists the same four libraries plus `cytools`, which is only needed for the optional Calabi–Yau Analyst and is best installed the conda way described in step 9. If you do not need it, the four libraries above are all you need.
+PyMuPDF (`pymupdf`) is what converts the PDFs that users attach: without it everything else works, but an attached PDF is refused with a message saying so. `backend/python/requirements.txt` lists the same five libraries plus `cytools`, which is only needed for the optional Calabi–Yau Analyst and is best installed the conda way described in step 9. If you do not need it, the five libraries above are all you need.
 
 ### 8. Configure the environment
 
@@ -451,6 +486,10 @@ OPENAI_API_KEY=sk-...
 # change me: the absolute path printed at the end of step 7.
 PYTHON_BIN=/Users/you/solver-agent/backend/python/.venv/bin/python
 
+# --- files ------------------------------------------------------------------
+# Where attached documents and the files computations produce are kept.
+FILE_STORAGE_DIR=data/files
+
 # --- server -----------------------------------------------------------------
 PORT=3000
 LOG_LEVEL=info
@@ -461,6 +500,7 @@ Notes:
 
 - No spaces around `=`, no quotes needed, one setting per line. Lines starting with `#` are ignored.
 - `PYTHON_BIN` must be an **absolute** path (starting with `/`, or `C:\` on native Windows), not `python/.venv/bin/python`.
+- `FILE_STORAGE_DIR` is where files are kept: by default `data/files` inside `backend/`. The folder is created at the first start and Git ignores it. Deleting the folder deletes the attached documents and the plots of every conversation. See [File storage](#file-storage).
 - The file is validated when the backend starts (`backend/src/config/env.ts`). If a required value is missing or malformed the server prints the offending names and stops, so a typo is caught immediately rather than mid-run.
 - Every other setting (timeouts, memory caps, turn budgets, pricing overrides) has a sensible default and is documented in the [Configuration reference](#configuration-reference). You do not need any of them for a first run.
 
@@ -524,7 +564,7 @@ npm run dev
 
 You should see log lines ending with something like `Server listening` together with `"port":3000`. This terminal also stays open; it prints one line per request and per agent action while you use the app. `npm run dev` restarts automatically whenever a source file changes, which matters when you edit prompts or model settings later.
 
-If instead you see `Invalid environment configuration`, a `.env` value is missing or malformed; the message names it. If you see a MongoDB connection error (`MongoServerSelectionError`, `authentication failed`), re-check `MONGODB_URI`: the password, and, on Atlas, that your IP address is allowed under *Network Access*.
+If instead you see `Invalid environment configuration` or `Invalid file storage configuration`, a `.env` value is missing or malformed; the message names it. If you see a MongoDB connection error (`MongoServerSelectionError`, `authentication failed`), re-check `MONGODB_URI`: the password, and, on Atlas, that your IP address is allowed under *Network Access*.
 
 Open **[http://localhost:4200](http://localhost:4200)** in your browser. You should see the Solver Agent interface with an empty conversation list.
 
@@ -569,7 +609,7 @@ git pull
 cd backend && npm install && cd ../frontend && npm install
 ```
 
-then restart both servers. If `backend/python/requirements.txt` changed, re-run the `pip install` line from step 7 with the new package names.
+then restart both servers. If `backend/python/requirements.txt` changed, re-run the `pip install` line from step 7 with the new package names. An installation made before documents could be attached needs PyMuPDF added once: `python/.venv/bin/pip install "pymupdf>=1.24,<2"` from `backend/` (or, if `PYTHON_BIN` points at a conda environment, `conda run -n <environment> pip install "pymupdf>=1.24,<2"`).
 
 ## Configuration reference
 
@@ -580,11 +620,12 @@ All variables are read from `backend/.env` and validated in `backend/src/config/
 | --------------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MONGODB_URI`               | *(required)*             | MongoDB connection string.                                                                                                                      |
 | `MONGODB_DB`                | *(required)*             | Database name. Collections are created lazily.                                                                                                  |
-| `OPENAI_API_KEY`            | `""`                     | OpenAI key. Required for any role routed to `openai`, which by default is all of them and always the Reference Seeker and side-talk web search. |
+| `FILE_STORAGE_DIR`          | `data/files`             | Directory in which files are kept (attached documents, files produced by computations), absolute or relative to `backend/`. See [File storage](#file-storage). |
+| `OPENAI_API_KEY`            | `""`                     | OpenAI key. Required for any role routed to `openai`, which by default is all of them and the Reference Seeker and side-talk web search unless those are routed to `claude`. |
 | `ANTHROPIC_API_KEY`         | `""`                     | Anthropic key, used by roles routed to `claude`.                                                                                                |
 | `HUGGINGFACE_API_KEY`       | `""`                     | HuggingFace token, used by roles routed to `huggingface` (Inference Router, `https://router.huggingface.co/v1`).                                |
 | `GEMINI_API_KEY`            | `""`                     | Google AI Studio key, used by roles routed to `gemini` (Gemini Developer API via `@google/genai`).                                              |
-| `MODEL_PRICING_JSON`        | *(unset)*                | JSON object merged over the built-in pricing table, e.g. `{"gpt-5.6-sol":{"input":4,"cachedInput":0.4,"output":20}}` in USD per million tokens. |
+| `MODEL_PRICING_JSON`        | *(unset)*                | JSON object merged over the built-in pricing table, e.g. `{"gpt-6.2-sol":{"input":2,"cachedInput":0.1,"output":10}}` in USD per million tokens. |
 | `PYTHON_BIN`                | `python3`                | Interpreter used by the sandbox. Point it at your venv or conda env.                                                                            |
 | `PYTHON_TIMEOUT_MS`         | `60000`                  | Wall-clock cap per `run_python` call for the symbolic and CY sub-agents (halved in `fast` mode).                                                |
 | `PYTHON_HEAVY_TIMEOUT_MS`   | `240000`                 | Wall-clock cap for the numerical sub-agent, so compiled C++ searches have room.                                                                 |
@@ -593,8 +634,11 @@ All variables are read from `backend/.env` and validated in `backend/src/config/
 | `PYTHON_MAX_MEMORY_BYTES`   | `2147483648` (2 GiB)     | `RLIMIT_AS` / `RLIMIT_DATA` cap inherited by C++ binaries and the Wolfram kernel. macOS does not reliably enforce it; Linux does.               |
 | `PYTHON_MAX_OUTPUT_BYTES`   | `8388608` (8 MiB)        | Hard cap on captured stdout + stderr before a run is killed.                                                                                    |
 | `PYTHON_MAX_ARTIFACT_BYTES` | `2097152` (2 MiB)        | Files larger than this are dropped from the artifacts with a `skipped` marker.                                                                  |
+| `DOCUMENT_READ_MAX_CHARS`   | `40000`                  | Most characters of a document one `read_document` call returns to a model; a longer range is cut at a page boundary and the model is told where to continue. |
+| `DOCUMENT_READER_MAX_TURNS` | `30`                     | Most model calls of the Document Reader in one lookup: rounds of searches and reads (several calls may share a round), then its report. When the rounds are used it is told to report what it has found, and if it asks for more, its last call is made without tools: a lookup that runs out of budget returns a partial result, not an error. |
+| `DOCUMENT_READER_MAX_CHARS` | `400000`                 | Most characters the Document Reader's tools return in one lookup (about 100,000 tokens); past it, it is told to report in the same way. |
 | `AGENT_MAX_TURNS`           | `40`                     | Maximum Responses API turns for one Main solver run before it is marked `failed`.                                                               |
-| `SUB_AGENT_MAX_TURNS`       | `12`                     | Maximum turns for any sub-agent (computation, verification, reference lookup).                                                                  |
+| `SUB_AGENT_MAX_TURNS`       | `12`                     | Maximum turns for a sub-agent (computation, verification, reference lookup). The Document Reader has its own budget, `DOCUMENT_READER_MAX_TURNS`.                                                                  |
 | `PORT`                      | `3000`                   | HTTP port.                                                                                                                                      |
 | `LOG_LEVEL`                 | `info`                   | pino level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent`.                                                                       |
 | `CORS_ORIGIN`               | `*`                      | Allowed origin for direct browser access. Irrelevant when going through the Angular proxy.                                                      |
@@ -602,6 +646,57 @@ All variables are read from `backend/.env` and validated in `backend/src/config/
 
 
 Model selection is deliberately **not** an environment variable: which provider, model and reasoning effort each agent uses is code in `backend/src/agents/llmClient.ts`, so the choice is reviewed, versioned and unit-tested together with the pricing table. See [Changing model providers and models](#changing-model-providers-and-models).
+
+## File storage
+
+MongoDB holds the records of Solver Agent: conversations, ledgers, entries, usage. It does not hold files. The bytes of the attached documents, and of the files computations produce, are kept in a **file store**: a directory of the machine, one file per object. A database is an expensive place to keep megabytes of PDF; a disk is made for it, which is also why neither the size nor the number of the documents is limited.
+
+`FILE_STORAGE_DIR` names the directory (absolute, or relative to `backend/`); by default it is `backend/data/files`. At startup the server creates it if needed, checks that it can use it and logs `File storage ready` with its path; if it cannot, it stops and says why (`Invalid file storage configuration: …`). One server process per directory.
+
+**One database, one file store.** The records say that a file exists, the store has its bytes, and the cleanup deletes from the store every document that no record of *its* database refers to. So two **different databases** must never share a directory, even two databases of the same cluster (two installations with different `MONGODB_DB`, for instance): each would delete the documents of the other.
+
+The server enforces it. The first time a database and an empty directory are used together, it writes the same identifier in each (the file `installation.json` at the root of the directory, the record `fileStore` of the collection `installation`), and logs `File store tied to the database`. From then on it refuses to start (`Invalid file storage configuration: …`) with the directory of another database, with a directory that holds files but no `installation.json`, or with an empty directory while the database has files elsewhere. To move the files, copy the whole directory, `installation.json` included, then change the setting.
+
+To check the directory the settings name:
+
+```bash
+cd backend
+npx tsx debug/checkFileStorage.ts
+```
+
+It writes, reads, copies, lists and deletes a few small objects under `selftest/`, removes them, and prints one line per check. It does not touch MongoDB or any other file.
+
+### What is stored where
+
+| In the file store | Content |
+| ----------------- | ------- |
+| `documents/<sha256>/original` | An attached file, as it was uploaded. `<sha256>` is the SHA-256 of the file. |
+| `documents/<sha256>/text/<extractor>.json.gz` | Its text, page by page, as the models and the Documents view read it (a compressed JSON array, one string per page). |
+| `documents/<sha256>/pages/<n>` | The image of page `n` as it was given to a model. |
+| `generated/<conversationId>/<fileId>` | A file produced by a computation (a plot, a table). |
+
+What belongs to an attached document is filed under the hash of its content, so a file present in several conversations, or copied by a fork, is stored once. MongoDB keeps one record per document of a conversation (`documents`: name, size, hash, number of pages, outline) and one per generated file (`generatedFiles`: name, type, size), and nothing of their content.
+
+Deleting a conversation deletes its generated files and its document records, and what is stored for a document content once no record refers to it any more. An hourly cleanup removes the uploads that were never sent with a message, after a day, and anything under `documents/` left without a record by a deletion that was interrupted. The cleanup and an upload of the same file at the same moment cannot lose the file: an object is deleted only at the version the cleanup listed, and the upload writes its objects after its record.
+
+The text of a document is read from the store when a model or a user first reads it, and kept in memory for the following reads (up to 32 million characters over all documents).
+
+### Moving the files of an earlier version out of MongoDB
+
+Earlier versions kept the files in MongoDB: generated files in the field `data` of their record (`generatedFiles`). The present version does not read them there. Until the files are moved, the generated files (plots, tables) of existing conversations cannot be opened (the conversations themselves, their ledgers and their text are unaffected), and the server says so at each start: `Files stored by an earlier version are still in MongoDB`.
+
+`backend/debug/migrateFilesToStore.ts` moves them, to the directory the settings name. Run it from `backend/`, with the `.env` of the installation to migrate:
+
+```bash
+npx tsx debug/migrateFilesToStore.ts            # 1. reports what MongoDB holds; changes nothing
+npx tsx debug/migrateFilesToStore.ts --copy     # 2. copies it to the store; MongoDB is left as it is
+npx tsx debug/migrateFilesToStore.ts --purge    # 3. removes from MongoDB what the store returns intact
+```
+
+- `--copy` changes nothing in MongoDB: an earlier version keeps working from it.
+- `--purge` first copies what is not in the store yet, then removes each file from MongoDB only once the same bytes have been read back from the store. The records of `generatedFiles` stay, without their `data`.
+- Every step can be run again. A file that could not be moved is listed with the reason and stays in MongoDB.
+- The space freed inside `generatedFiles` is reused by MongoDB for new records but is not returned to the disk by itself.
 
 ## Using Solver Agent
 
@@ -645,19 +740,21 @@ A solved (or unsolved) problem is only useful to others if they can see exactly 
 | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `report.html`          | The conversation exactly as the web UI shows it: your messages and the assistant's replies interleaved with the ledger step cards in chronological order, each card expandable to its content, code, output, plots and files, with dependency links, light and dark themes and "expand all". Math is rendered with KaTeX and code highlighted with Prism at export time; the page is fully self-contained (styles and fonts inlined, no script from the network) and opens offline from the unzipped folder, where it loads figures from `artifacts/`. |
 | `report.tex`           | The publication document, a self-contained LaTeX source styled like the app: a header card per entry (type colour, badges, dependencies, model, duration), block cards for code (syntax-highlighted), output, results and verdicts, watermarks on rejected / superseded entries, hyperlinked cross-references. The models' math is reproduced verbatim; a macro they invented that no package defines is typeset as its own name in red (as KaTeX shows it in the app) instead of stopping the compiler. Compile from the zip root with `latexmk -pdf report.tex` (pdfLaTeX, XeLaTeX and LuaLaTeX all work; prefer XeLaTeX if the run produced unusual Unicode) or upload the whole zip to Overleaf. |
-| `ledger.json`          | The raw records (conversation, ledger, entries, messages, usage per role and model, file index, prompt hashes) for programmatic use. The `userId` and provider response ids are omitted. |
+| `ledger.json`          | The raw records (conversation, ledger, entries, messages, usage per role and model, file index, attached documents with their hashes, the program that converted them and the pages given to a model, prompt hashes) for programmatic use. The `userId` and provider response ids are omitted. |
 | `artifacts/<entryId>/` | Every file produced by the sandbox, per entry (plots, CSVs, ...). Files skipped at run time because they exceeded the size cap are listed in the report but absent here. |
 | `code/<entryId>.py`    | The final script of each computation entry, exactly as it was executed.                                                                                              |
+| `documents/<documentId>/` | For each attached document: the file as it was uploaded (`original/<name>`), the stored text of its pages (`pages.json`, for PDFs and text files) and the image of every page a model viewed (`page-NNNN.png`). `pages.json` is the text the models read; the hash recorded with each read is the SHA-256 of the texts of its pages, in order, each followed by a form feed, so it can be recomputed from this file. |
 
-`report.tex` has three sections:
+`report.tex` has three sections, or four when documents are attached:
 
 1. **Header**: title, ids, creation and export dates, ledger status, reasoning speed, the optional tools that were enabled, the models actually used per agent role (from the usage records, so a conversation that switched providers lists every model), a SHA-256 over the system prompts, and the Solver Agent version.
-2. **Prompts**: the problem statement and every follow-up, verbatim and in order.
-3. **Ledger**: every entry in chronological order with a type badge, the agent that produced it, its status, its reasoning speed, the entries it depends on (hyperlinked), its summary and its body. Computation entries add the task given to the sub-agent, the code, stdout and stderr verbatim, the result, embedded figures, the duration and the model. Verification entries add the verdict, the method, the justification and the counter-example (or the list of issues for a full verification). Rejected and superseded entries are kept in place with a visible marker: they are part of the record.
+2. **Prompts**: the problem statement and every follow-up, verbatim and in order, with the documents attached to each.
+3. **Documents** (when there are any): each attached document with its size, SHA-256, the program and version that converted it, where its files are in the bundle, and which of its pages were given to a model.
+4. **Ledger**: every entry in chronological order with a type badge, the agent that produced it, its status, its reasoning speed, the entries it depends on (hyperlinked), its summary and its body. Computation entries add the task given to the sub-agent, the code, stdout and stderr verbatim, the result, embedded figures, the duration and the model. Verification entries add the verdict, the method, the justification and the counter-example (or the list of issues for a full verification). Entries whose agent was given something from a document list it: the pages read or viewed, each with the hash of what was returned, the passages the Document Reader reported with the result of the quote check, and the data files handed to the code. Rejected and superseded entries are kept in place with a visible marker: they are part of the record.
 
 System prompts are identified by their SHA-256 only (per prompt in the header table and in `ledger.json`, plus a combined hash); the texts themselves live in `backend/src/agents/systemPrompts.ts`, so a reader recomputes the hashes from the published repository to check that a run used the published prompts. Opt-in tool prompts and the notes they append to the Main solver's prompt are listed only when the tool was enabled; side-talk and the Proof Narrator are not part of the ledger and are not included.
 
-The export is rendered deterministically from the database by `backend/src/export/`; no model is called, so it is free and can be repeated at any time. Models' hidden chain-of-thought is never stored and therefore not exported; the ledger records what the models committed to, not what they considered.
+The export is rendered deterministically from the stored records and files by `backend/src/export/`; no model is called, so it is free and can be repeated at any time. Models' hidden chain-of-thought is never stored and therefore not exported; the ledger records what the models committed to, not what they considered.
 
 ### From the REST API
 
@@ -668,22 +765,29 @@ Everything the UI does goes through the JSON API under `/api`, so you can drive 
 | -------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `GET`    | `/api/health`                                       | Liveness check.                                                                                                                                                          |
 | `GET`    | `/api/conversations?userId=...&limit=...`           | List a user's conversations, most recent first.                                                                                                                          |
-| `POST`   | `/api/conversations`                                | Create a conversation + ledger and start the solver. Body: `{ userId, problemStatement, title?, reasoningSpeed?: "high"                                                  |
+| `POST`   | `/api/conversations`                                | Create a conversation + ledger and start the solver. Body: `{ userId, problemStatement, documentIds?, title?, reasoningSpeed?: "high"                                                  |
 | `GET`    | `/api/conversations/:id`                            | Conversation document (status, settings, usage aggregate).                                                                                                               |
 | `PATCH`  | `/api/conversations/:id`                            | Update `title` and / or `status` (for example `archived`).                                                                                                               |
-| `DELETE` | `/api/conversations/:id`                            | Delete the conversation, ledger, entries, files, side-talk and usage records. Refused while a run is in flight.                                                          |
+| `DELETE` | `/api/conversations/:id`                            | Delete the conversation, ledger, entries, files, attached documents, side-talk and usage records. Refused while a run is in flight.                                                          |
 | `POST`   | `/api/conversations/:id/fork`                       | Fork. Body: `{ upToCreatedAt: ISO-8601, title?, markSolved? }`. Copies messages and entries created up to and including that timestamp.                                  |
 | `POST`   | `/api/conversations/:id/pause`                      | Abort the in-flight run and mark the conversation `paused`.                                                                                                              |
 | `POST`   | `/api/conversations/:id/resume`                     | Resume from the existing ledger. Returns `202`.                                                                                                                          |
 | `POST`   | `/api/conversations/:id/narrate`                    | Ask the Proof Narrator to generate the solution walkthrough (conversation must be `solved`). Returns `202`; the text arrives as a `ledger.narrative.set` event.          |
 | `GET`    | `/api/conversations/:id/usage`                      | Usage aggregate plus a per-role / per-model breakdown.                                                                                                                   |
 | `GET`    | `/api/conversations/:id/messages`                   | User-facing messages.                                                                                                                                                    |
-| `POST`   | `/api/conversations/:id/messages`                   | Follow-up. Body: `{ content, reasoningSpeed?, additionalTools? }`. Pauses any in-flight run, appends a `problem_followup` entry, re-activates the solver. Returns `202`. |
+| `POST`   | `/api/conversations/:id/messages`                   | Follow-up. Body: `{ content, documentIds?, reasoningSpeed?, additionalTools? }`; `documentIds` attaches uploads to the conversation. Pauses any in-flight run, appends a `problem_followup` entry, re-activates the solver. Returns `202`. |
 | `GET`    | `/api/conversations/:id/ledger`                     | Ledger document (`status`, `problemStatement`, `normalizedProblem`, `finalAnswer`, `narrative`).                                                                         |
 | `GET`    | `/api/conversations/:id/ledger/entries?since=<ISO>` | Ledger entries, optionally only those created after `since`.                                                                                                             |
 | `GET`    | `/api/conversations/:id/files`                      | Metadata of every generated file.                                                                                                                                        |
 | `GET`    | `/api/conversations/:id/files/:fileId`              | Raw bytes of a generated file with the right `Content-Type`.                                                                                                             |
-| `GET`    | `/api/conversations/:id/export`                     | Zip bundle with `report.html`, `report.tex`, `ledger.json`, `artifacts/` and `code/`, see [Exporting a session](#exporting-a-session).                                  |
+| `GET`    | `/api/documents/limits`                             | What may be uploaded: `{ extensions }`. Neither size nor number is limited. |
+| `POST`   | `/api/documents?name=<file name>&userId=<user>`     | Upload a file to attach. The body is the file itself (`Content-Type: application/octet-stream`). Answers `201` with `{ document }` once the file is converted, or `document_rejected` with the reason. The upload belongs to that user until its id is sent in `documentIds` with a problem or a follow-up; unsent uploads are deleted after a day. |
+| `DELETE` | `/api/documents/:documentId?userId=<user>`          | Withdraw an upload that has not been sent. Documents of a conversation cannot be removed. |
+| `GET`    | `/api/conversations/:id/documents`                  | The documents attached to the conversation (name, kind, size, SHA-256, pages, table of contents, converter). |
+| `GET`    | `/api/conversations/:id/documents/:documentId/pages?from=&to=` | The stored text of pages `from`..`to` (25 at most per request): exactly what `read_document` gives a model. |
+| `GET`    | `/api/conversations/:id/documents/:documentId/pages/:page/image` | The image of a page, as `view_document_page` gives it to a model. |
+| `GET`    | `/api/conversations/:id/documents/:documentId/original` | The file as it was uploaded, as a download. |
+| `GET`    | `/api/conversations/:id/export`                     | Zip bundle with `report.html`, `report.tex`, `ledger.json`, `artifacts/`, `code/` and `documents/`, see [Exporting a session](#exporting-a-session).                                  |
 | `GET`    | `/api/conversations/:id/side-talk`                  | Side-talk history.                                                                                                                                                       |
 | `POST`   | `/api/conversations/:id/side-talk`                  | Ask a side-talk question. Body: `{ content, webSearch? }`. Synchronous; returns the assistant turn with its `loadedEntries` / `loadedArtifacts`.                         |
 | `DELETE` | `/api/conversations/:id/side-talk[/:messageId]`     | Clear the side-talk history or one message.                                                                                                                              |
@@ -747,22 +851,27 @@ solver-agent/
 ├── diagram.png               ← architecture diagram
 ├── backend/                  ← Express + MongoDB orchestrator
 │   ├── src/
-│   │   ├── index.ts          ← bootstrap: Mongo, run recovery, routes, graceful shutdown
+│   │   ├── index.ts          ← bootstrap: file store, Mongo, run recovery, routes, graceful shutdown
 │   │   ├── config/           ← env.ts (zod-validated env), pricing.ts (per-model USD rates)
 │   │   ├── agents/           ← one file per agent + llmClient facade + prompts + tool schemas
 │   │   │   └── __tests__/    ← mock-based unit tests (npm test)
-│   │   ├── tools/            ← Main-solver tool handlers (ledger, compute, verify, files)
+│   │   ├── tools/            ← Main-solver tool handlers (ledger, compute, verify, files, documents)
+│   │   ├── documents/        ← attached documents: type detection, conversion, page text, search, quote check, access log
+│   │   │   └── __tests__/    ← pages, search, quote check, type detection, against an in-memory database and file store (npm test)
 │   │   ├── services/         ← solverOrchestrator, forkConversation, narrativeService
 │   │   ├── export/           ← session export: document model, HTML + LaTeX renderers, zip
-│   │   │   └── __tests__/    ← fixture-based renderer tests (npm test)
+│   │   │   └── __tests__/    ← renderer tests on a fixture, and the export of a conversation with documents (npm test)
 │   │   ├── routes/           ← Express routers under /api
-│   │   ├── repositories/     ← thin MongoDB data-access layer per collection
+│   │   ├── repositories/     ← thin data-access layer per collection (records in MongoDB, bytes in the file store)
+│   │   ├── storage/          ← the file store: local directory, key layout, migration out of MongoDB
+│   │   │   └── __tests__/    ← one contract run against the memory and directory stores, the migration, generated files (npm test)
 │   │   ├── db/               ← mongo.ts (client, collections, indexes), types.ts (domain model)
 │   │   ├── events/           ← eventBus.ts (typed in-process pub/sub + agent activity)
 │   │   ├── python/           ← runner.ts: spawns the sandbox subprocess
 │   │   └── util/             ← errors, ids, logger, asyncHandler
 │   ├── python/
-│   │   ├── runner.py         ← the sandbox itself (rlimits, artifact capture, matplotlib Agg)
+│   │   ├── runner.py         ← the sandbox itself (rlimits, input files, artifact capture, matplotlib Agg)
+│   │   ├── convert_pdf.py    ← PDF → text of each page and page images (PyMuPDF), run in the sandbox
 │   │   └── requirements.txt
 │   ├── debug/                ← audit and live smoke scripts (npx tsx debug/<script>.ts)
 │   ├── docs/                 ← offline CYTools API reference used to write the CY prompt
@@ -775,9 +884,9 @@ solver-agent/
     │   ├── core/state/       ← conversation-store (signals + SSE reducer), drafts, layout, theme, user
     │   ├── core/utils/       ← markdown.ts (marked + katex + prism + dompurify), time.ts
     │   ├── features/sidebar/ ← conversation list, new-conversation dialog
-    │   ├── features/content/ ← timeline, step cards, composer, proof graph, side-talk, usage meter
+    │   ├── features/content/ ← timeline, step cards, composer, proof graph, documents view, side-talk, usage meter
     │   ├── features/artifacts/ ← right-hand panel and its tabs
-    │   └── shared/           ← icon, badges, dialogs, markdown renderer, resizable pane
+    │   └── shared/           ← icon, badges, dialogs, markdown renderer, attachment picker, resizable pane
     ├── src/styles/           ← design tokens, reset, typography, KaTeX overrides
     ├── proxy.conf.json       ← /api → http://localhost:3000 for ng serve
     └── README.md             ← frontend-specific notes
@@ -805,9 +914,13 @@ Read these files in this order and the rest will make sense.
 
 `src/agents/stepVerificationAgent.ts`**,** `fullVerificationAgent.ts`: the verifiers. They receive the target entry (or the whole ledger) as text, may call fresh computation sub-agents, and must end with the structured verdict, which the tool handler persists as a `verification` entry.
 
+`src/documents/` **+** `src/tools/documentTools.ts`**,** `documentReaderTool.ts`**,** `src/agents/documentReaderAgent.ts`: attached documents. `ingest.ts` takes an upload through type detection (`detect.ts`) and conversion (`pdf.ts` runs `python/convert_pdf.py` in the sandbox; `textPages.ts` cuts text files into pages) and stores it through `repositories/documentsRepo.ts`: one record per conversation in MongoDB, the page texts and the bytes once per file content in the file store. `manifest.ts` writes the list of documents that goes into a model's input. `access.ts` is the only code that hands document content to a model: it returns page text, a page image or search excerpts (`search.ts`, BM25 over the stored pages) together with a `DocumentAccess` record (pages and hash of what was returned), and the tool handlers save those records on a ledger entry. `quotes.ts` checks the Document Reader's quotes against the stored text. `inputFiles.ts` turns `inputDocumentIds` into the files placed in the sandbox. `attach.ts` moves uploads into a conversation, `sweep.ts` deletes what is no longer used, `forkDocuments.ts` copies the records to a fork.
+
 `src/services/solverOrchestrator.ts`: run lifecycle. Keeps an in-memory map of in-flight runs (one per conversation) with an `AbortController`, implements `startSolverRun`, `pauseSolverRun`, `resumeSolverRun`, drains runs on shutdown and recovers interrupted ones on boot. Wraps each run in a usage context so every model call is attributed to the conversation.
 
 `src/routes/*.ts`: thin Express routers that validate with `zod`, call repositories / services, and emit events. `src/repositories/*.ts` are equally thin wrappers over MongoDB collections; `src/db/mongo.ts` creates indexes on connect.
+
+`src/storage/`: where the bytes of files are kept (see [File storage](#file-storage)). `blobStore.ts` defines a store, keys to bytes, with the two operations the cleanup relies on (write unless present, delete only at a listed version); `localBlobStore.ts` implements it on a directory, `memoryBlobStore.ts` in memory for the tests. `keys.ts` is the layout of the keys, `index.ts` chooses the store from the settings, `contract.ts` is the set of checks every store passes, `binding.ts` ties a store to the one database whose files it holds and refuses any other pairing at startup, and `legacy.ts` moves the files earlier versions left in MongoDB. Only `documentsRepo.ts` and `filesRepo.ts` read and write files in the store.
 
 `src/export/`: the session export behind `GET /:id/export` (`routes/export.ts`). `buildExport.ts` loads the conversation, ledger, entries, generated files and usage records and shapes them into a renderer-independent `ExportDocument` (`types.ts`); `systemPromptCatalog.ts` picks the prompts that governed the run and hashes them; `renderHtml.ts` and `renderLatex.ts` serialise the document; `renderHtml.ts` reproduces the app's conversation view through `markdownToHtml.ts` (a server-side twin of the frontend's Markdown pipeline: KaTeX for math, Prism for code, raw HTML reduced to harmless formatting tags without attributes, except for the solver's figure `<img>` tags, which are redirected to `artifacts/`) and `htmlAssets.ts` (KaTeX stylesheet with its fonts inlined as data URIs, so the page works offline); `palette.ts` holds the colours shared by both renderers, mirroring the app's light theme; `renderLatex.ts` goes through `markdownToLatex.ts`, a `marked`-based converter that shields code, lifts math spans out before lexing so `_`, `^` and `\` inside formulas survive, escapes prose only, then puts the math back (display `$$` becomes `\[…\]`, KaTeX-style `$$\begin{align}…$$` becomes a bare `align`, blank lines inside display math are dropped), and `highlightPython.ts`, a small tokenizer that colours code inside `fvextra` Verbatim blocks (the `listings` package cannot handle non-Latin-1 output under pdfLaTeX); `zipBundle.ts` lays the reports, `ledger.json`, artifacts and code out as a zip stream with `archiver`. The renderers are pure functions of the document, which is what `export/__tests__/` exercises against a synthetic fixture.
 
@@ -823,7 +936,9 @@ The frontend is a standalone-component Angular app with signals and no NgModules
 
 **API.** `core/api/api.service.ts` wraps every REST endpoint listed above; `core/api/stream.service.ts` manages one `EventSource` per conversation with exponential-backoff reconnection and typed event parsing. `core/api/dto.ts` mirrors the backend types in `backend/src/db/types.ts`; when you add an entry type, tool or agent on the backend, this is the first frontend file to update.
 
-**Layout.** `app.component` hosts the three panes and the resizable dividers (`shared/resizable-pane.directive.ts`, widths persisted by `core/state/layout.service.ts`). `features/sidebar/` owns the conversation list and the *New problem* dialog. `features/content/content.component` is the conversation page: header with the Side-talk / Graph / Solution toggles and the usage meter, banners for pause / error / reconnect, the scrolling timeline of `chat-message` and `ledger-entry-card` components, the `agent-activity` strip and the `composer`. `features/artifacts/artifacts-panel.component` renders the selected entry with one component per tab (`entry-content`, `code`, `output`, `plot`, `files`, `final-answer`).
+**Layout.** `app.component` hosts the three panes and the resizable dividers (`shared/resizable-pane.directive.ts`, widths persisted by `core/state/layout.service.ts`). `features/sidebar/` owns the conversation list and the *New problem* dialog. `features/content/content.component` is the conversation page: header with the Side-talk / Graph / Solution toggles and the usage meter, banners for pause / error / reconnect, the scrolling timeline of `chat-message` and `ledger-entry-card` components, the `agent-activity` strip and the `composer`. `features/artifacts/artifacts-panel.component` renders the selected entry with one component per tab (`entry-content`, `code`, `output`, `plot`, `files`, `document`, `final-answer`).
+
+**Documents.** `shared/attachment-picker.component` is the file picker used by the *New problem* dialog and the composer: a file is uploaded as soon as it is picked, and its chip shows the progress, then its size and number of pages, or the reason it was refused. `features/content/documents-view.component` is the Documents view (the documents of the conversation, the pages given to a model, the stored text and page images), and `features/artifacts/tabs/document-tab.component` shows what the selected entry's agent was given. Which pages were given to whom is computed from the ledger entries in `core/utils/documents.ts`.
 
 **Proof graph.** `features/content/proof-graph.component` renders the `dependsOn` DAG as SVG. Layout is computed by ELK inside a web worker (`proof-graph-layout.worker.ts`, driven by `proof-graph-layout.service.ts`) so large ledgers never block the UI thread.
 
@@ -864,7 +979,7 @@ When the Main solver calls a sub-agent tool such as `cy_analyst_compute` with `{
 
 1. The tool handler (built with `makeComputationHandler` in `backend/src/tools/symbolicTool.ts`) loads the ledger entries named in `dependsOn` and formats them into a context string, so the sub-agent sees exactly the assumptions and results it is meant to build on and nothing else.
 2. It calls the sub-agent **runner**, a function `(input: { task, context?, reasoningSpeed, signal? }) => Promise<ComputationResult>`, wrapped in `trackAgentActivity` so the UI shows the agent working. The runner is a fresh, stateless LLM loop: it receives the task and context as its first user message, may call its own tools (`run_python` for the sandbox agents) as many times as it needs within `SUB_AGENT_MAX_TURNS`, and must finish with a message conforming to a strict JSON schema (`computationSubAgentResultSchema` or a custom one).
-3. The handler persists a ledger entry of the sub-agent's own `type` and `tool` attribution, with the final code, captured stdout / stderr, duration and any generated files (stored in the `generatedFiles` collection), emits `ledger.entry.added`, and returns a JSON summary including the new `entryId` to the Main solver.
+3. The handler persists a ledger entry of the sub-agent's own `type` and `tool` attribution, with the final code, captured stdout / stderr, duration and any generated files (bytes in the file store, one record each in the `generatedFiles` collection), emits `ledger.entry.added`, and returns a JSON summary including the new `entryId` to the Main solver.
 4. The agent loop in `mainSolverAgent.ts` marks that entry as a *pending computation*: the solver may not call any other tool until it appends a `result` entry interpreting it and listing the `entryId` in `dependsOn`. Any later `verify_full_solution` verdict is invalidated by the new computation.
 5. The step and full-solution verifiers receive a **twin** of the same tool (same name, `task` only, no `dependsOn`) so they can re-run the sub-agent independently, with no access to the ledger.
 
@@ -996,12 +1111,12 @@ The frontend needs to know the new entry type and agent to display them, and nee
 
 Not every sub-agent is a computation. The Reference Seeker searches the web; you might want one that queries a proof assistant, a symbolic engine reached over HTTP, an institutional database, or a large-language-model "critic" with no tools at all. The plumbing above is unchanged (types, schemas, flag, handler via `makeComputationHandler`, guards, verifiers, frontend); only the runner differs. Follow `referenceSeekerAgent.ts`:
 
-1. Build the initial input from `task` and `context` and loop for at most `env.SUB_AGENT_MAX_TURNS` turns, calling `createResponse` from `llmClient.ts` with your `reasoningRole`, your prompt, the tools you want (`tools: [...]` for function tools you dispatch yourself, `webSearch: true` for OpenAI's hosted search) and a `responseFormat` schema for the final message.
+1. Build the initial input from `task` and `context` and loop for at most `env.SUB_AGENT_MAX_TURNS` turns, calling `createResponse` from `llmClient.ts` with your `reasoningRole`, your prompt, the tools you want (`tools: [...]` for function tools you dispatch yourself, `webSearch: true` for the provider's hosted web tools) and a `responseFormat` schema for the final message.
 2. After each turn, push the returned `reasoning`, `message` and tool-call items back into the input (manual state), dispatch any function calls to your own code and append their `function_call_output`, and stop when the response contains a final message.
 3. Parse the final message with your schema and return a `ComputationResult`: `status` (`success` | `timeout` | `error`), `result`, `summary`, `error`, and empty `code` / `stdout` / `stderr` / `artifacts` if there is nothing to record. Returning this shape is what lets `makeComputationHandler` persist the entry unchanged.
 4. Declare a structured-output schema in `toolSchemas.ts` (see `referenceSeekerResultSchema`), and keep the `status` field so the ledger entry lands as `accepted` or `rejected` correctly.
 
-Two constraints to keep in mind: hosted web search exists only on the OpenAI back-end, so a sub-agent that needs it must stay on `openai` in `PROVIDER_MATRIX`; and if your runner calls external services, return their failures inside the `ComputationResult` (`status: "error"`) rather than throwing, so the Main solver can react.
+Two constraints to keep in mind: hosted web search exists only on the OpenAI and Claude back-ends, so a sub-agent that needs it must stay on `openai` or `claude` in `PROVIDER_MATRIX`. If your loop re-feeds output items itself, keep the `web_search_call` items: on Claude they carry the search results Anthropic needs to see again on the next turn; and if your runner calls external services, return their failures inside the `ComputationResult` (`status: "error"`) rather than throwing, so the Main solver can react.
 
 ### Writing the sub-agent prompt
 
@@ -1089,8 +1204,8 @@ const PROVIDER_MATRIX: Matrix<LlmProvider> = {
 };
 
 const MODEL_MATRIX: Matrix<string> = {
-  high: { main_solver: "gpt-5.6-sol", full_verification: "gpt-5.6-sol", /* ... */ },
-  fast: { main_solver: "gpt-5.6-luna", /* ... */ side_talk: "gpt-5.6-terra" },
+  high: { main_solver: "gpt-6.3-astra", full_verification: "gpt-6.3-astra", /* ... */ },
+  fast: { main_solver: "gpt-6.1-terra", /* ... */ side_talk: "gpt-6-luna" },
 };
 
 const EFFORT_MATRIX: Matrix<ReasoningEffort> = {
@@ -1123,8 +1238,8 @@ Because the matrices are per role, you can mix vendors freely: run the Main solv
    };
    const MODEL_MATRIX = {
      high: {
-       main_solver: "claude-fable-5",  // was "gpt-5.6-sol"
-       full_verification: "gpt-5.6-sol",
+       main_solver: "claude-fable-5",  // was "gpt-6.3-astra"
+       full_verification: "gpt-6.3-astra",
        // ...
      },
    };
@@ -1134,7 +1249,7 @@ Because the matrices are per role, you can mix vendors freely: run the Main solv
 
 **Example: make** `fast` **mode fully open-weight via HuggingFace.** Set `HUGGINGFACE_API_KEY`, then uncomment the HuggingFace block in the `fast` rows of `PROVIDER_MATRIX` and `MODEL_MATRIX` (DeepSeek V4 Pro for solving, GLM-5.2 for cross-checking, V4 Flash for cheap computation and narration) and comment out the OpenAI lines. Leave `reference_seeker` and `side_talk` on OpenAI; see the caveats.
 
-**Example: run everything except web search on Gemini.** Set `GEMINI_API_KEY`, then uncomment the Gemini blocks in `PROVIDER_MATRIX` and `MODEL_MATRIX` for the speed you want (`high`: `gemini-3.1-pro-preview` for the main solver, full verification and the CY analyst, `gemini-3.8-flash` for step verification, computation and narration; `fast`: `gemini-3.8-flash` everywhere) and comment out the OpenAI lines. `reference_seeker` and `side_talk` stay on OpenAI because they depend on OpenAI's hosted web search, so `OPENAI_API_KEY` is still needed for those two roles (or disable the Reference Seeker in the conversation's additional tools and leave the side-talk web-search switch off). Structured output combined with function calling is a Gemini 3 feature; stick to the Gemini 3 models above for the sub-agent roles.
+**Example: run everything except web search on Gemini.** Set `GEMINI_API_KEY`, then uncomment the Gemini blocks in `PROVIDER_MATRIX` and `MODEL_MATRIX` for the speed you want (`high`: `gemini-3.1-pro-preview` for the main solver, full verification and the CY analyst, `gemini-3.8-flash` for step verification, computation and narration; `fast`: `gemini-3.8-flash` everywhere) and comment out the OpenAI lines. `reference_seeker` and `side_talk` stay on OpenAI (or Claude) because Gemini has no hosted web search wired in, so `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`) is still needed for those two roles (or disable the Reference Seeker in the conversation's additional tools and leave the side-talk web-search switch off). Structured output combined with function calling is a Gemini 3 feature; stick to the Gemini 3 models above for the sub-agent roles.
 
 **Changing only the effort.** To make verification cheaper without changing models, lower `EFFORT_MATRIX.high.step_verification` from `"high"` to `"medium"`. Effort is where most of the cost lives on reasoning models, since reasoning tokens are billed as output.
 
@@ -1142,7 +1257,7 @@ After any change, run the offline invariant check and the unit tests:
 
 ```bash
 cd backend
-npx tsx debug/agentLoopAudit.ts   # every (speed, role) resolves; web_search roles on OpenAI; every model priced
+npx tsx debug/agentLoopAudit.ts   # every (speed, role) resolves; web_search roles on OpenAI or Claude; every model priced
 npm test
 ```
 
@@ -1163,7 +1278,7 @@ Any model id your provider accepts can go straight into `MODEL_MATRIX`; there is
 If you would rather not edit code when list prices change, override or extend the table at runtime with `MODEL_PRICING_JSON` in `.env`:
 
 ```dotenv
-MODEL_PRICING_JSON={"claude-opus-5-1":{"input":5,"cachedInput":0.5,"output":25},"gpt-5.6-sol":{"input":3.5,"cachedInput":0.35,"output":18}}
+MODEL_PRICING_JSON={"claude-opus-5-1":{"input":5,"cachedInput":0.5,"output":25},"gpt-6.2-sol":{"input":2,"cachedInput":0.1,"output":10}}
 ```
 
 Malformed entries are skipped with a warning; the rest of the table is unaffected. `npx tsx debug/agentLoopAudit.ts` asserts that every model referenced by `MODEL_MATRIX` has a price, so run it after editing either file.
@@ -1187,14 +1302,16 @@ The whole rest of the codebase, agents, tools, orchestration, usage tracking and
 
 ### Provider caveats
 
-- **Hosted web search is OpenAI-only.** The Reference Seeker and the side-talk "web search" switch rely on OpenAI's server-side `web_search` tool. The Claude, Gemini and HuggingFace clients silently drop the `webSearch` flag (the audit script makes this visible), so `reference_seeker` and `side_talk` must stay on `openai` unless you implement a search tool for the other providers (Gemini's `googleSearch` grounding tool would be the natural candidate). `debug/agentLoopAudit.ts` asserts this invariant.
-- **State handling differs.** OpenAI keeps chained sub-agent turns server-side via `previous_response_id`. Claude, Gemini and HuggingFace only emulate it with an evictable in-process cache, so for those providers the computation and verification sub-agents automatically switch to manual state (the full history is re-sent every turn). This is correct but uses more input tokens; prompt caching (`promptCacheKey`) mitigates the cost on OpenAI, Anthropic's cache reads are priced in `pricing.ts`, and Gemini's implicit caching shows up as `cached_tokens` automatically.
+- **Hosted web search is OpenAI and Claude only.** The Reference Seeker and the side-talk "web search" switch rely on the provider's server-side web tools: OpenAI's `web_search`, or Anthropic's `web_search` plus `web_fetch` (which lets Claude read a full page or PDF from its search results). The Gemini and HuggingFace clients silently drop the `webSearch` flag (the audit script makes this visible), so `reference_seeker` and `side_talk` must stay on `openai` or `claude` unless you implement a search tool for the other providers (Gemini's `googleSearch` grounding tool would be the natural candidate). `debug/agentLoopAudit.ts` asserts this invariant. Searches are billed per call by both vendors on top of tokens, and that fee is not included in the usage cost tracking.
+- **State handling differs.** OpenAI keeps chained sub-agent turns server-side via `previous_response_id`. Claude, Gemini and HuggingFace only emulate it with an evictable in-process cache, so for those providers the computation and verification sub-agents automatically switch to manual state (the full history is re-sent every turn). This is correct but sends more input tokens; prompt caching keeps the cost down: OpenAI's is automatic (helped by `promptCacheKey`), Gemini's implicit caching shows up as `cached_tokens` by itself, and Claude's is requested by the client (next point).
+
+
 - **Gemini thought signatures.** Gemini 3 requires the opaque `thoughtSignature` returned on a function call to be echoed back on that exact part, or the next request fails with a 400. `geminiClient.ts` stores the signature on the `function_call` item (`__geminiThoughtSignature`), regroups parallel calls into one `model` content and places all `functionResponse` parts first in the following `user` content, exactly as the API demands. A call that reaches Gemini without a signature (history produced by another provider) is sent with the documented `skip_thought_signature_validator` sentinel and logged. Thought *summaries* are surfaced as `reasoning` items but not re-sent unless signed, which keeps input tokens down.
 - **Images.** `fetch_artifact_file` delivers pictures to the model as `input_image` parts. Text-only chat models on HuggingFace (for example DeepSeek) may reject them; pick a vision-capable model for roles that inspect plots (`main_solver`, the verifiers, `side_talk`, `proof_narrator`) or accept that the model will only see the file's metadata. Gemini receives `data:` URLs as `inlineData` (all Gemini 3 models are multimodal).
 - **Structured output.** Sub-agents end with a strict JSON-schema message. All four clients support it, but smaller open-weight models sometimes wrap the JSON in prose; `parseStructuredOutput` then returns `status: "error"` and the solver retries. If you see many `parse_error` results with a given model, raise its effort or choose a stronger one for that role. On Gemini, a JSON schema *together with* function declarations is a Gemini 3 feature; if an older Gemini model rejects the combination, the client retries the turn once without the schema (logged as a warning) and relies on the lenient parser.
 - **Gemini has no "disable parallel tool calls" switch.** `parallelToolCalls: false` is ignored; every loop already dispatches N calls per turn, so this only affects how often the model batches them.
 - **Reasoning-only replies.** A response with neither a function call nor a message (truncated or reasoning-only) yields `finalMessage === null`; every loop handles it by treating the turn as empty and continuing, up to the turn budget. Very small `maxOutputTokens` values make this frequent.
-- **Pricing drift.** The bundled prices are list prices as of August 2026 (September 2026 for Gemini). Override them with `MODEL_PRICING_JSON` rather than trusting the defaults forever.
+- **Pricing drift.** The bundled prices are list prices as of August 2026 (September 2026 for Gemini, November 2026 for Anthropic). Override them with `MODEL_PRICING_JSON` rather than trusting the defaults forever.
 
 
 
@@ -1225,7 +1342,9 @@ When you change a prompt, evaluate on a handful of problems you know well and re
 | `npm run build`                               | Compile to `dist/` with `tsc`.                                                                                                              |
 | `npm start`                                   | Run the compiled build (`node dist/index.js`).                                                                                              |
 | `npm run typecheck`                           | `tsc --noEmit`; the fastest way to find every exhaustive map you forgot.                                                                    |
-| `npm test`                                    | Node's built-in test runner over `src/agents/__tests__/*.test.ts` and `src/export/__tests__/*.test.ts` via `tsx --test`. Mock-based, offline, free. |
+| `npm test`                                    | Node's built-in test runner, via `tsx --test`, over the suites of `src/agents/__tests__/`, `src/export/__tests__/`, `src/python/__tests__/`, `src/documents/__tests__/` and `src/storage/__tests__/`. Mock-based, offline, free. |
+| `npm run test:documents`                      | Only the suites about attached documents.                                                                                                   |
+| `npm run test:storage`                        | Only the suites about the file store.                                                                                                       |
 | `npm run test:audit`                          | Only the provider client audit suite.                                                                                                       |
 | `npx tsx debug/agentLoopAudit.ts`             | Offline audit of the routing matrices, pricing coverage and the known provider translation quirks.                                          |
 | `RUN_LIVE=1 npx tsx debug/openaiLiveSmoke.ts` | Opt-in live smoke test of the exact Responses API request patterns the loops use, on the cheap fast-tier model (well under a cent per run). |
@@ -1243,11 +1362,16 @@ When you change a prompt, evaluate on a handful of problems you know well and re
 | `npm run lint`  | ESLint with `angular-eslint` and `typescript-eslint`. |
 
 
-**Tests.** The three suites in `backend/src/agents/__tests__/` are the safety net for the two areas where bugs are expensive, and `backend/src/export/__tests__/export.test.ts` checks the session export (HTML and LaTeX renderers, the Markdown-to-HTML pipeline's sanitising of model-written HTML and figure rewriting, the Markdown-to-LaTeX converter's escaping, code shielding and math passthrough including nested delimiters, the zip layout) against a synthetic ledger fixture:
+**Tests.** The suites in `backend/src/agents/__tests__/` are the safety net for the areas where bugs are expensive, and `backend/src/export/__tests__/export.test.ts` checks the session export (HTML and LaTeX renderers, the Markdown-to-HTML pipeline's sanitising of model-written HTML and figure rewriting, the Markdown-to-LaTeX converter's escaping, code shielding and math passthrough including nested delimiters, the zip layout) against a synthetic ledger fixture:
 
 - `clientAudit.test.ts` monkey-patches the OpenAI, Anthropic, Gemini and HuggingFace SDK transports to capture the exact wire request built from a realistic solver input (instructions, ledger context, reasoning items, tool calls and outputs, images) across single calls and multi-turn loops, and checks that usage is mapped back correctly for cost tracking.
 - `computationGuard.test.ts` covers the in-code guard rails in `mainSolverAgent.ts`: pending-computation blocking, the verification gate, their re-seeding from a persisted ledger, and the parse helpers.
 - `subAgentLoop.test.ts` covers the sub-agent loops' state strategy per provider and the recovery from a lost `previous_response_id` chain.
+- `documentTools.test.ts` covers attached documents in the loops, with the real handlers against an in-memory database and the model scripted turn by turn: the document tools are offered only when there are documents; a read by the Main Solver adds one `document_read` entry and a refused read none; what a verifier or the Document Reader is given lands on its own entry, also when it fails part-way; a file given to a computation is recorded on the computation; the two guards that concern reading (while a computation awaits its interpretation, after a `verified` verdict); and the reminder to call `submit_final_answer` when a verified answer is written as a plain message, on the OpenAI and the Claude paths, with its limit and the cases where it must not be sent.
+
+Attached documents have three more suites. `backend/src/documents/__tests__/documents.test.ts` covers what is accepted, how a text file is cut into pages, what a read, a page view and a search return and record, the check of a quote against its page, the files handed to code, and what a fork copies; PDFs are converted for real when the sandbox's Python has PyMuPDF, and those tests are skipped, with the reason, when it does not. `backend/src/python/__tests__/inputFiles.test.ts` runs real scripts to check the input files of a run: the bytes, that they are read-only, that they are not returned as produced files and that the next run does not find them. `backend/src/export/__tests__/documents.test.ts` builds the bundle of a conversation with documents and checks the Documents section, the files under `documents/`, that every hash on an entry can be computed again from those files, and both reports. The in-memory database of these suites (`documents/__tests__/memoryDb.ts`) implements only the MongoDB operations the repositories use and throws on any other, so a new kind of query has to be added there before a test can rely on it.
+
+The file store has two suites in `backend/src/storage/__tests__/`. `storage.test.ts` runs one set of checks (`contract.ts`: what is written is what is read, write-once under simultaneous writers, listing, deletion that spares what was written since it was listed, refusal of keys that leave the store) against the store in memory and the one in a directory; then the choice of the store from the settings, the layout of the keys, and the migration out of MongoDB (nothing changed by a report, nothing removed that the store does not return intact, a second run finds nothing to do). `generatedFiles.test.ts` follows the files of a computation through creation, a model fetching one, the export, a fork and deletion. `npx tsx debug/checkFileStorage.ts` runs the same checks against the directory the settings name.
 
 Tests never hit the network. A test that accidentally routes to a real provider is treated as a bug; the audit script flags the matrix configuration that would cause it.
 
@@ -1259,9 +1383,15 @@ Tests never hit the network. A test that accidentally routes to a real provider 
 
 `Invalid environment configuration` **on startup.** A required variable is missing or malformed; the message lists the keys. `MONGODB_URI` and `MONGODB_DB` are always required, and at least one provider key must be set.
 
+`Invalid file storage configuration` **on startup.** The directory named by `FILE_STORAGE_DIR` cannot be used, or it is the directory of another database ([one database, one file store](#file-storage)); the message says which.
+
+**After an update, plots of older conversations no longer open** (the log says `Files stored by an earlier version are still in MongoDB`). They are still in the database, where the present version no longer reads them. Move them with `debug/migrateFilesToStore.ts`: see [Moving the files of an earlier version out of MongoDB](#moving-the-files-of-an-earlier-version-out-of-mongodb).
+
 `Failed to spawn Python runner (<path>)`**.** `PYTHON_BIN` does not point at an executable interpreter. Use an absolute path and confirm `"$PYTHON_BIN" -c "import sympy, numpy, scipy, matplotlib"` succeeds.
 
 **Every computation returns** `ModuleNotFoundError`**.** The interpreter in `PYTHON_BIN` is not the one you installed the libraries into (typically the system `python3` instead of the venv). Fix the path, restart the backend.
+
+**An attached PDF is refused with** `PyMuPDF is not installed for the Python that runs the sandbox (<path>)`**.** The library that converts PDFs is missing from the interpreter `PYTHON_BIN` points at. The message ends with the command to run: `"<path>" -m pip install "pymupdf>=1.24,<2"`. Run it as given, then attach the file again; the backend does not need a restart. A plain `pip install -r backend/python/requirements.txt` is not a substitute: `pip` on its own installs for whichever Python comes first on your `PATH` (often the system or Homebrew one), not for the sandbox's, and can upgrade the libraries of that other Python along the way. On a server the message says the sandbox service lacks the library instead: rebuild and redeploy its image (see [Updating](#updating)).
 
 **Computations keep timing out.** Raise `PYTHON_TIMEOUT_MS` (symbolic / CY) or `PYTHON_HEAVY_TIMEOUT_MS` (numerical), and if you pinned `PYTHON_MAX_CPU_SECONDS` raise it too. Remember `fast` mode halves the wall-clock budget. Wolfram's cold start alone takes several seconds.
 
@@ -1271,7 +1401,6 @@ Tests never hit the network. A test that accidentally routes to a real provider 
 
 `400 ... thought_signature` **or** `function call ... missing signature` **from Gemini.** A `function_call` reached `geminiClient.ts` without its `thoughtSignature`, usually because the history was produced by another provider (you switched `PROVIDER_MATRIX` mid-conversation) or was persisted before the switch. The client already sends the skip-validation sentinel for such calls; if Gemini still rejects the request, start a new conversation on the new provider.
 
-**Solver stops with a prose message and the conversation shows** `paused`**.** The model ended its turn without calling `submit_final_answer`. Click **Resume**, or send a follow-up such as "continue and submit the verified answer". If it happens often with a particular model, strengthen the `<persistence>` section of `MAIN_SOLVER_PROMPT` or pick a stronger model for `main_solver`.
 
 `submit_final_answer is blocked` **in the ledger.** Working as intended: the solver tried to finish without a fresh `verified` verdict. It will call `verify_full_solution` next.
 
@@ -1293,7 +1422,7 @@ Known limitations of the current design, roughly in the order you are likely to 
 - **Single-node orchestration.** In-flight runs, the event bus and the `previous_response_id` emulation caches live in the Node process. Two backend instances would not see each other's runs. Swapping the bus for Redis pub/sub and the in-flight map for a queue is the natural next step.
 - **Sandbox is process-level, not a VM.** The runner uses a scrubbed environment, a temporary working directory and POSIX rlimits (CPU, memory, output), which is adequate for code written by your own agents on your own machine; it is not a substitute for a container or gVisor when running untrusted problems from untrusted users. macOS does not enforce `RLIMIT_AS`.
 - **Ledger compaction is coarse.** The Main solver sees the last 100 entries verbatim (`MAX_LEDGER_ENTRIES_VERBATIM`) and only a type count for older ones. Very long proofs may lose early detail from the solver's view; the verifiers and `get_ledger_entries` still see everything.
-- **Web search depends on OpenAI.** See the provider caveats.
+- **Web search depends on OpenAI or Claude.** See the provider caveats.
 - **No streaming of partial model output.** Entries arrive whole. Token-level streaming of the assistant message is not implemented.
 - **Verification is probabilistic.** Adversarial re-derivation and numerical probing catch most errors but are not a proof assistant. A Lean / Coq export of the ledger would be a meaningful addition.
 

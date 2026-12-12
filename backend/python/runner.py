@@ -1,9 +1,10 @@
 """Sandboxed Python runner for the Solver Agent.
 
 The runner is invoked as a one-shot subprocess by ``src/python/runner.ts``.
-Code is read from STDIN, executed in an isolated temporary directory with
-matplotlib forced to the non-interactive ``Agg`` backend, and any open
-figures are saved as PNG artifacts. After the script finishes, a single
+A JSON object ``{"code": ..., "inputFiles": [...]}`` is read from STDIN; the
+code is executed in an isolated temporary directory with matplotlib forced to
+the non-interactive ``Agg`` backend, and any open figures are saved as PNG
+artifacts. After the script finishes, a single
 JSON line prefixed with ``__SOLVER_RUNNER_RESULT__`` is written to STDOUT
 that lists the produced artifacts so the Node side can pick them up.
 
@@ -15,7 +16,11 @@ Layout per invocation::
 
     <tmp>/
         script.py            # the user code as written by the runner
+        inputs/              # the input files of the run, read-only
         artifacts/           # any files the script writes (and auto-saved figures)
+
+The script finds ``inputs/`` in the environment variable ``SOLVER_INPUTS_DIR``.
+Input files are never returned as artifacts.
 
 The runner refuses to keep artifacts larger than ``--max-artifact-bytes``
 to avoid pathological matplotlib renders blowing up the ledger.
@@ -27,6 +32,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import runpy
 import sys
 import tempfile
@@ -34,6 +40,32 @@ import traceback
 from pathlib import Path
 
 RESULT_PREFIX = "__SOLVER_RUNNER_RESULT__"
+INPUTS_DIR_VARIABLE = "SOLVER_INPUTS_DIR"
+# Same rule as isSafeInputFileName in src/python/runner.ts.
+SAFE_INPUT_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,199}$")
+
+
+def _write_input_files(inputs_dir: Path, input_files: list) -> None:
+    """Write the input files of the run and make them read-only.
+
+    Read-only guards against a script overwriting its inputs by accident; the
+    script owns the files, so it does not stop one that sets out to.
+    """
+
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    for item in input_files:
+        name = item.get("name") if isinstance(item, dict) else None
+        data = item.get("data") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not SAFE_INPUT_NAME.fullmatch(name):
+            raise ValueError(f"invalid input file name: {name!r}")
+        if not isinstance(data, str):
+            raise ValueError(f"input file {name} has no data")
+        target = inputs_dir / name
+        if target.exists():
+            raise ValueError(f"two input files are named {name}")
+        target.write_bytes(base64.b64decode(data, validate=True))
+        target.chmod(0o444)
+    inputs_dir.chmod(0o555)
 
 
 def _save_open_figures(artifacts_dir: Path) -> None:
@@ -161,7 +193,16 @@ def main() -> int:
     parser.add_argument("--cpu-seconds", type=int, default=0)
     args = parser.parse_args()
 
-    code = sys.stdin.read()
+    try:
+        payload = json.loads(sys.stdin.read())
+        code = payload["code"]
+        input_files = payload.get("inputFiles") or []
+        if not isinstance(code, str) or not isinstance(input_files, list):
+            raise ValueError("'code' must be a string and 'inputFiles' a list")
+    except Exception as e:
+        sys.stderr.write(f"[runner] invalid request on stdin: {e}\n")
+        return 2
+    del payload
 
     _force_matplotlib_agg()
 
@@ -172,6 +213,15 @@ def main() -> int:
 
         script_path = tmp_path / "script.py"
         script_path.write_text(code)
+
+        inputs_dir = tmp_path / "inputs"
+        try:
+            _write_input_files(inputs_dir, input_files)
+        except Exception as e:
+            sys.stderr.write(f"[runner] could not write the input files: {e}\n")
+            return 2
+        del input_files
+        os.environ[INPUTS_DIR_VARIABLE] = str(inputs_dir)
 
         # Run with cwd = artifacts/ so any file the script writes via a
         # relative path is automatically collected as an artifact.

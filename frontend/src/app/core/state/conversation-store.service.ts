@@ -5,6 +5,7 @@ import { ApiService } from "../api/api.service";
 import {
   AdditionalTools,
   AgentTool,
+  AttachedDocument,
   Conversation,
   ConversationMessage,
   ConversationStatus,
@@ -16,7 +17,14 @@ import {
   SolverEvent,
 } from "../api/dto";
 import { StreamService } from "../api/stream.service";
+import { DocumentCoverage, computeDocumentCoverage } from "../utils/documents";
 import { UserService } from "./user.service";
+
+/** A document, and optionally a page of it, to show in the Documents view. */
+export interface DocumentFocus {
+  documentId: string;
+  page?: number;
+}
 
 export interface SolverErrorBanner {
   conversationId: string;
@@ -42,6 +50,27 @@ export class ConversationStoreService {
   readonly ledger = signal<Ledger | null>(null);
   readonly ledgerEntries = signal<LedgerEntry[]>([]);
   readonly messages = signal<ConversationMessage[]>([]);
+  /** Documents attached to the selected conversation, oldest first. */
+  readonly documents = signal<AttachedDocument[]>([]);
+
+  /** The documents of the selected conversation, by id. */
+  readonly documentsById = computed(
+    () => new Map(this.documents().map((doc) => [doc._id, doc] as const)),
+  );
+
+  /**
+   * What the models were given of each document, worked out from the ledger
+   * entries. A page absent from it was given to no model.
+   */
+  readonly documentCoverage = computed<Map<string, DocumentCoverage>>(() =>
+    computeDocumentCoverage(this.ledgerEntries()),
+  );
+
+  /**
+   * Set to ask the content area to show a document (and a page of it); the
+   * Documents view clears it once it has moved there.
+   */
+  readonly documentFocus = signal<DocumentFocus | null>(null);
 
   readonly selectedEntryId = signal<string | null>(null);
   readonly solverError = signal<SolverErrorBanner | null>(null);
@@ -141,6 +170,8 @@ export class ConversationStoreService {
           this.ledger.set(null);
           this.ledgerEntries.set([]);
           this.messages.set([]);
+          this.documents.set([]);
+          this.documentFocus.set(null);
           this.selectedEntryId.set(null);
           this.solverError.set(null);
           this.activeAgents.set([]);
@@ -179,6 +210,7 @@ export class ConversationStoreService {
     problemStatement: string,
     reasoningSpeed?: ReasoningSpeed,
     additionalTools?: AdditionalTools,
+    documentIds: string[] = [],
   ): Observable<string> {
     return this.api
       .createConversation({
@@ -186,6 +218,7 @@ export class ConversationStoreService {
         problemStatement,
         ...(reasoningSpeed ? { reasoningSpeed } : {}),
         ...(additionalTools ? { additionalTools } : {}),
+        ...(documentIds.length > 0 ? { documentIds } : {}),
       })
       .pipe(
         tap((res) => {
@@ -223,7 +256,11 @@ export class ConversationStoreService {
       );
   }
 
-  sendMessage(content: string): void {
+  /**
+   * Sends a follow-up, with the uploads to attach to it. A refusal (for
+   * instance an upload that was withdrawn) is shown in the error banner.
+   */
+  sendMessage(content: string, documentIds: string[] = []): void {
     const id = this.selectedConversationId();
     if (!id) return;
     // Always echo the current reasoning speed so the backend has it even if
@@ -235,8 +272,22 @@ export class ConversationStoreService {
           cyAnalyst: this.selectedCyAnalyst(),
           referenceSeeker: this.selectedReferenceSeeker(),
         },
+        documentIds,
       })
-      .subscribe();
+      .subscribe({
+        next: () => {
+          if (documentIds.length > 0) this.reloadDocuments(id);
+        },
+        error: (err: unknown) => {
+          if (!this.matchesSelected(id)) return;
+          this.solverError.set({
+            conversationId: id,
+            code: this.errorCode(err) ?? "message_not_sent",
+            message: this.serverMessage(err) ?? "The message could not be sent.",
+            ts: new Date().toISOString(),
+          });
+        },
+      });
   }
 
   setReasoningSpeed(speed: ReasoningSpeed): void {
@@ -364,6 +415,11 @@ export class ConversationStoreService {
     this.selectedEntryId.set(id);
   }
 
+  /** Shows a document, and optionally one of its pages, in the Documents view. */
+  showDocument(documentId: string, page?: number): void {
+    this.documentFocus.set({ documentId, ...(page ? { page } : {}) });
+  }
+
   dismissSolverError(): void {
     this.solverError.set(null);
   }
@@ -376,6 +432,8 @@ export class ConversationStoreService {
     this.solverError.set(null);
     this.selectedEntryId.set(null);
     this.activeAgents.set([]);
+    this.documents.set([]);
+    this.documentFocus.set(null);
     this.usage.set(this.selectedConversation()?.usage ?? null);
 
     forkJoin({
@@ -383,6 +441,7 @@ export class ConversationStoreService {
       ledger: this.api.getLedger(id),
       entries: this.api.listEntries(id),
       usage: this.api.getUsage(id),
+      documents: this.api.listDocuments(id),
     })
       .pipe(
         catchError((err) => {
@@ -397,7 +456,18 @@ export class ConversationStoreService {
         this.ledger.set(res.ledger.ledger);
         this.ledgerEntries.set(res.entries.entries);
         this.usage.set(res.usage.usage);
+        this.documents.set(res.documents.documents);
       });
+  }
+
+  /** Fetches the list of documents again, after some were attached. */
+  private reloadDocuments(id: string): void {
+    this.api.listDocuments(id).subscribe({
+      next: (res) => {
+        if (this.matchesSelected(id)) this.documents.set(res.documents);
+      },
+      error: () => undefined,
+    });
   }
 
   private applyEvent(event: SolverEvent): void {
@@ -470,6 +540,12 @@ export class ConversationStoreService {
           if (list.some((m) => m._id === event.message._id)) return list;
           return [...list, event.message];
         });
+        // A message that came with documents this tab does not know yet
+        // (sent from another tab, for instance).
+        const known = this.documentsById();
+        if (event.message.documentIds?.some((documentId) => !known.has(documentId))) {
+          this.reloadDocuments(event.conversationId);
+        }
         return;
       }
 
@@ -530,6 +606,18 @@ export class ConversationStoreService {
     this.conversations.update((list) =>
       list.map((c) => (c._id === id ? { ...c, ...patch } : c)),
     );
+  }
+
+  /** The reason the server gave for refusing a request, if it gave one. */
+  private serverMessage(err: unknown): string | null {
+    const message = (err as { error?: { error?: { message?: unknown } } } | null)?.error?.error
+      ?.message;
+    return typeof message === "string" && message.trim() !== "" ? message : null;
+  }
+
+  private errorCode(err: unknown): string | null {
+    const code = (err as { error?: { error?: { code?: unknown } } } | null)?.error?.error?.code;
+    return typeof code === "string" && code !== "" ? code : null;
   }
 
   private formatError(err: unknown): string {

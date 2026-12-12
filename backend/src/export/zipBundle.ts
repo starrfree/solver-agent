@@ -12,6 +12,8 @@ import type { ExportBundle } from "./types";
  *   ledger.json    raw records for programmatic use
  *   artifacts/     files produced by the sandbox, per entry
  *   code/          final script of each computation entry
+ *   documents/     attached documents, per document: the original file, the
+ *                  stored text of its pages, the page images a model viewed
  *
  * The returned archive is already finalised; pipe it to a response or a file.
  * Errors are emitted on the stream (`archive.on("error", ...)`).

@@ -1,4 +1,4 @@
-import { HttpClient, HttpResponse } from "@angular/common/http";
+import { HttpClient, HttpEvent, HttpResponse } from "@angular/common/http";
 import { Injectable, inject } from "@angular/core";
 import { Observable } from "rxjs";
 
@@ -7,6 +7,10 @@ import {
   ConversationResponse,
   ConversationStatus,
   CreateConversationResponse,
+  DocumentLimits,
+  DocumentPagesResponse,
+  DocumentResponse,
+  DocumentsResponse,
   EntriesResponse,
   LedgerResponse,
   ListConversationsResponse,
@@ -36,6 +40,8 @@ export class ApiService {
     title?: string;
     reasoningSpeed?: ReasoningSpeed;
     additionalTools?: AdditionalTools;
+    /** Uploads to attach to the problem (`uploadDocument`). */
+    documentIds?: string[];
   }): Observable<CreateConversationResponse> {
     return this.http.post<CreateConversationResponse>(`${BASE}/conversations`, input);
   }
@@ -114,13 +120,74 @@ export class ApiService {
   postMessage(
     id: string,
     content: string,
-    options?: { reasoningSpeed?: ReasoningSpeed; additionalTools?: AdditionalTools },
+    options?: {
+      reasoningSpeed?: ReasoningSpeed;
+      additionalTools?: AdditionalTools;
+      /** Uploads to attach with this follow-up (`uploadDocument`). */
+      documentIds?: string[];
+    },
   ): Observable<MessageResponse> {
     return this.http.post<MessageResponse>(`${BASE}/conversations/${id}/messages`, {
       content,
       ...(options?.reasoningSpeed ? { reasoningSpeed: options.reasoningSpeed } : {}),
       ...(options?.additionalTools ? { additionalTools: options.additionalTools } : {}),
+      ...(options?.documentIds?.length ? { documentIds: options.documentIds } : {}),
     });
+  }
+
+  // --- Documents -----------------------------------------------------------
+
+  /** What may be uploaded: the file extensions. */
+  getDocumentLimits(): Observable<DocumentLimits> {
+    return this.http.get<DocumentLimits>(`${BASE}/documents/limits`);
+  }
+
+  /**
+   * Sends a file. The events report how much has been sent, then the
+   * document once the server has converted it. The upload belongs to nothing
+   * until its id is sent, by the same user, with a problem or a follow-up.
+   */
+  uploadDocument(file: File, userId: string): Observable<HttpEvent<DocumentResponse>> {
+    return this.http.post<DocumentResponse>(`${BASE}/documents`, file, {
+      params: { name: file.name, userId },
+      headers: { "Content-Type": "application/octet-stream" },
+      reportProgress: true,
+      observe: "events",
+    });
+  }
+
+  /** Withdraws an upload that has not been sent with a message. */
+  deleteUpload(documentId: string, userId: string): Observable<void> {
+    return this.http.delete<void>(`${BASE}/documents/${encodeURIComponent(documentId)}`, {
+      params: { userId },
+    });
+  }
+
+  listDocuments(id: string): Observable<DocumentsResponse> {
+    return this.http.get<DocumentsResponse>(`${BASE}/conversations/${id}/documents`);
+  }
+
+  /** The text of pages `from` to `to`, as the models are given it. */
+  getDocumentPages(
+    id: string,
+    documentId: string,
+    from: number,
+    to: number,
+  ): Observable<DocumentPagesResponse> {
+    return this.http.get<DocumentPagesResponse>(
+      `${BASE}/conversations/${id}/documents/${encodeURIComponent(documentId)}/pages`,
+      { params: { from: String(from), to: String(to) } },
+    );
+  }
+
+  /** Address of the picture of a page, as the models are shown it. */
+  documentPageImageUrl(id: string, documentId: string, page: number): string {
+    return `${BASE}/conversations/${id}/documents/${encodeURIComponent(documentId)}/pages/${page}/image`;
+  }
+
+  /** Address of the file as it was uploaded. */
+  documentOriginalUrl(id: string, documentId: string): string {
+    return `${BASE}/conversations/${id}/documents/${encodeURIComponent(documentId)}/original`;
   }
 
   listSideTalk(id: string): Observable<SideTalkMessagesResponse> {

@@ -10,9 +10,12 @@ import {
   DEFAULT_REASONING_SPEED,
   Ledger,
   LedgerEntry,
+  StoredDocument,
 } from "../db/types";
+import { buildDocumentManifest } from "../documents/manifest";
 import { eventBus, trackAgentActivity } from "../events/eventBus";
 import { conversationRepo } from "../repositories/conversationRepo";
+import { documentsRepo } from "../repositories/documentsRepo";
 import { ledgerRepo } from "../repositories/ledgerRepo";
 import { logger } from "../util/logger";
 import {
@@ -25,11 +28,14 @@ import {
 } from "./llmClient";
 import {
   MAIN_SOLVER_CY_ANALYST_NOTE,
+  MAIN_SOLVER_DOCUMENTS_NOTE,
   MAIN_SOLVER_PROMPT,
   MAIN_SOLVER_REFERENCE_SEEKER_NOTE,
 } from "./systemPrompts";
 import { buildMainSolverTools } from "./toolSchemas";
 import { cyAnalystComputeHandler } from "../tools/cyAnalystTool";
+import { consultDocumentsHandler } from "../tools/documentReaderTool";
+import { readDocumentHandler, viewDocumentPageHandler } from "../tools/documentTools";
 import { fetchArtifactFileHandler } from "../tools/fetchArtifactFileTool";
 import { ledgerAppendEntryHandler, ledgerSupersedeEntryHandler } from "../tools/ledgerTool";
 import { numericalComputeHandler } from "../tools/numericalTool";
@@ -94,11 +100,15 @@ async function runMainSolverTurnInner(
   const reasoningSpeed = conversation.reasoningSpeed ?? DEFAULT_REASONING_SPEED;
   const cyAnalyst = conversation.additionalTools?.cyAnalyst ?? false;
   const referenceSeeker = conversation.additionalTools?.referenceSeeker ?? false;
-  const tools = buildMainSolverTools({ cyAnalyst, referenceSeeker });
+  // The document tools exist only when there is something to read.
+  const documents = await documentsRepo.listByConversation(conversation._id);
+  const hasDocuments = documents.length > 0;
+  const tools = buildMainSolverTools({ cyAnalyst, referenceSeeker, documents: hasDocuments });
   const instructions = [
     MAIN_SOLVER_PROMPT,
     ...(cyAnalyst ? [MAIN_SOLVER_CY_ANALYST_NOTE] : []),
     ...(referenceSeeker ? [MAIN_SOLVER_REFERENCE_SEEKER_NOTE] : []),
+    ...(hasDocuments ? [MAIN_SOLVER_DOCUMENTS_NOTE] : []),
   ].join("\n\n");
   const signal = options.signal;
   const ctx: ToolContext = {
@@ -106,6 +116,7 @@ async function runMainSolverTurnInner(
     ledger,
     extraInputItems: [],
     reasoningSpeed,
+    documents,
     ...(signal ? { signal } : {}),
   };
   const finalAnswer: { value: FinalAnswerCapture | null } = { value: null };
@@ -117,6 +128,11 @@ async function runMainSolverTurnInner(
     numerical_compute: numericalComputeHandler,
     cy_analyst_compute: cyAnalystComputeHandler,
     seek_references: seekReferencesHandler,
+    // Offered only with attached documents; without, the model does not know
+    // them and a call would find no document.
+    read_document: readDocumentHandler,
+    view_document_page: viewDocumentPageHandler,
+    consult_documents: consultDocumentsHandler,
     verify_step: verifyStepHandler,
     verify_full_solution: verifyFullSolutionHandler,
     fetch_artifact_file: fetchArtifactFileHandler,
@@ -129,6 +145,7 @@ async function runMainSolverTurnInner(
     ledger,
     entries,
     messages,
+    documents,
   });
 
   let turn = 0;
@@ -482,15 +499,22 @@ function handleSubmitFinalAnswer(
 
 /**
  * While there are uninterpreted computations, the only tool calls permitted are
- * the interpreting 'result' append and reading an artifact (so the model can
- * inspect a plot/CSV before writing the interpretation). Everything else is
- * blocked. Exported so the guard's decision is unit-testable.
+ * the interpreting 'result' append and reading: an artifact (so the model can
+ * inspect a plot/CSV before writing the interpretation) or pages of an
+ * attached document (so it can compare the result with what a document
+ * states). Everything else is blocked, including consult_documents, which
+ * starts a sub-agent. Exported so the guard's decision is unit-testable.
  */
 export function isAllowedWhilePending(
   callName: string,
   isResultAppend: boolean,
 ): boolean {
-  return callName === "fetch_artifact_file" || isResultAppend;
+  return (
+    callName === "fetch_artifact_file" ||
+    callName === "read_document" ||
+    callName === "view_document_page" ||
+    isResultAppend
+  );
 }
 
 /**
@@ -585,6 +609,9 @@ export function parseStepVerdict(
  * Solution-affecting entry types: appending any of these after a verified
  * full verification invalidates that verdict (the candidate or its supporting
  * chain changed and must be re-verified before submission).
+ *
+ * 'document_read' and 'document_lookup' are deliberately absent, like
+ * 'reference_lookup': reading a document changes nothing in the solution.
  */
 const SOLUTION_MUTATING_TYPES: ReadonlySet<string> = new Set([
   "assumption",
@@ -625,6 +652,7 @@ interface BuildInitialInputArgs {
   ledger: Ledger;
   entries: LedgerEntry[];
   messages: ConversationMessage[];
+  documents: StoredDocument[];
 }
 
 /**
@@ -639,7 +667,12 @@ function buildInitialInput(args: BuildInitialInputArgs): ResponseInputItem[] {
   input.push({
     type: "message",
     role: "developer",
-    content: buildLedgerContextBlock(args.conversation, args.ledger, args.entries),
+    content: buildLedgerContextBlock(
+      args.conversation,
+      args.ledger,
+      args.entries,
+      args.documents,
+    ),
   });
   for (const m of args.messages) {
     if (m.role === "user" || m.role === "assistant") {
@@ -651,10 +684,16 @@ function buildInitialInput(args: BuildInitialInputArgs): ResponseInputItem[] {
 
 const MAX_LEDGER_ENTRIES_VERBATIM = 100;
 
-function buildLedgerContextBlock(
+/**
+ * The developer message that opens every run: the problem, the list of
+ * attached documents (never their content) and a compact view of the ledger.
+ * Exported so that what the solver is told about documents is unit-testable.
+ */
+export function buildLedgerContextBlock(
   conversation: Conversation,
   ledger: Ledger,
   entries: LedgerEntry[],
+  documents: StoredDocument[] = [],
 ): string {
   const lines: string[] = [];
   lines.push(`Conversation id: ${conversation._id}`);
@@ -666,6 +705,11 @@ function buildLedgerContextBlock(
   if (ledger.normalizedProblem) {
     lines.push("");
     lines.push(`Normalized problem:\n${ledger.normalizedProblem}`);
+  }
+  const manifest = buildDocumentManifest(documents);
+  if (manifest) {
+    lines.push("");
+    lines.push(manifest);
   }
   if (entries.length === 0) {
     lines.push("");

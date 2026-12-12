@@ -3,7 +3,9 @@ import { z } from "zod";
 
 import { DEFAULT_REASONING_SPEED } from "../db/types";
 import { eventBus } from "../events/eventBus";
+import { commitAttachment, DocumentIdsSchema, prepareAttachment } from "../documents/attach";
 import { conversationRepo } from "../repositories/conversationRepo";
+import { documentsRepo } from "../repositories/documentsRepo";
 import { ledgerRepo } from "../repositories/ledgerRepo";
 import {
   isRunInFlight,
@@ -42,6 +44,8 @@ const PostBody = z.object({
       referenceSeeker: z.boolean().optional(),
     })
     .optional(),
+  /** Uploads (`POST /api/documents`) to attach with this message. */
+  documentIds: DocumentIdsSchema.optional(),
 });
 
 router.post(
@@ -55,6 +59,13 @@ router.post(
     if (conversation.status === "archived") {
       throw new ConflictError("Cannot post to an archived conversation");
     }
+    // Checked before the run is paused or anything is written: a message
+    // whose documents are refused changes nothing. The uploads are those of
+    // the conversation's owner.
+    const uploads = await prepareAttachment(
+      conversation.userId,
+      parsed.data.documentIds ?? [],
+    );
     // If a solver run is currently in flight, pause it first so the
     // follow-up message lands cleanly in the ledger; the run is then
     // resumed below with the new message included in the input.
@@ -82,6 +93,12 @@ router.post(
       });
       conversation.additionalTools = parsed.data.additionalTools;
     }
+    const documents = await commitAttachment(uploads, {
+      conversationId: conversation._id,
+      ledgerId: conversation.ledgerId,
+    });
+    const documentIds = documents.map((d) => d._id);
+
     const followupEntry = await ledgerRepo.appendEntry({
       ledgerId: conversation.ledgerId,
       type: "problem_followup",
@@ -89,17 +106,22 @@ router.post(
       dependsOn: [],
       content: {
         summary: summarizeFollowup(parsed.data.content),
-        details: { body: parsed.data.content },
+        details: {
+          body: parsed.data.content,
+          ...(documentIds.length > 0 ? { documentIds } : {}),
+        },
       },
       tool: "user",
       reasoningSpeed: conversation.reasoningSpeed ?? DEFAULT_REASONING_SPEED,
     });
+    await documentsRepo.setAttachedEntry(documentIds, followupEntry._id);
 
     const message = await conversationRepo.appendMessage({
       conversationId: conversation._id,
       role: "user",
       content: parsed.data.content,
       relatedEntries: [followupEntry._id],
+      documentIds,
     });
     eventBus.emit({
       type: "conversation.message.added",

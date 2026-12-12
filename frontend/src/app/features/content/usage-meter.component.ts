@@ -25,6 +25,7 @@ const ROLE_LABELS: Record<UsageAgentRole, string> = {
   computation: "Computation",
   cy_analyst: "Calabi-Yau analyst",
   reference_seeker: "Reference seeker",
+  document_reader: "Document reader",
   proof_narrator: "Proof narrator",
   side_talk: "Side-talk",
 };

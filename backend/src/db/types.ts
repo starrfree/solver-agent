@@ -66,6 +66,7 @@ export type UsageAgentRole =
   | "computation"
   | "cy_analyst"
   | "reference_seeker"
+  | "document_reader"
   | "proof_narrator"
   | "side_talk";
 
@@ -110,6 +111,8 @@ export interface ConversationMessage {
   content: string;
   /** Ledger entry IDs referenced by this message (e.g. final_answer entry). */
   relatedEntries: string[];
+  /** Documents the user attached with this message (user messages only). */
+  documentIds?: string[];
   createdAt: Date;
 }
 
@@ -182,6 +185,10 @@ export type LedgerEntryType =
   | "numerical_computation"
   | "cy_analyst_computation"
   | "reference_lookup"
+  /** The Main solver read a passage, or looked at a page, of an attached document. */
+  | "document_read"
+  /** The Document Reader searched the attached documents for the Main solver. */
+  | "document_lookup"
   | "verification"
   | "correction"
   | "final_answer"
@@ -196,14 +203,15 @@ export type LedgerEntryTool =
   | "numerical"
   | "cy_analyst"
   | "reference_seeker"
+  | "document_reader"
   | "step_verification"
   | "full_verification"
   | "user";
 
 /**
- * Reference to a file persisted in the `generatedFiles` collection. The
- * ledger only ever stores this lightweight reference; the bytes live in
- * a dedicated collection and are served through the HTTP files endpoint.
+ * Reference to a file recorded in the `generatedFiles` collection. The
+ * ledger only ever stores this lightweight reference; the bytes are in the
+ * file store and are served through the HTTP files endpoint.
  */
 export interface LedgerEntryArtifact {
   /** Id of the persisted GeneratedFile. Omitted only when `skipped` is true. */
@@ -221,9 +229,9 @@ export interface LedgerEntryArtifact {
 }
 
 /**
- * Bytes of a file produced by the Python sandbox. Stored in its own
- * collection so the ledger entries stay small and the bytes can be
- * served / streamed without dragging the surrounding metadata along.
+ * Record of a file produced by the Python sandbox. Its bytes are in the file
+ * store (`storage/`), under `generated/<conversationId>/<_id>`; the database
+ * holds this description only.
  */
 export interface GeneratedFile {
   _id: string;
@@ -233,9 +241,12 @@ export interface GeneratedFile {
   name: string;
   mimeType: string;
   size: number;
-  /** Raw bytes (BSON binary). */
-  data: Buffer;
   createdAt: Date;
+}
+
+/** A generated file together with its bytes, read from the file store. */
+export interface GeneratedFileWithData extends GeneratedFile {
+  data: Buffer;
 }
 
 /** Free-form structured payload for an entry. Validated per-`type` at call sites. */
@@ -265,6 +276,120 @@ export interface LedgerEntryArtifacts {
   durationMs?: number;
   /** OpenAI response IDs produced by sub-agents while resolving this entry. */
   openaiResponseIds?: string[];
+  /**
+   * Every piece of an attached document that was delivered to a model while
+   * this entry was produced. Together, these records are the account of what
+   * the models saw of the documents: content reaches a model through a tool
+   * call only, and each such call adds one record here.
+   */
+  documentAccesses?: DocumentAccess[];
+  /** Attached documents the scripts of this entry could read as files. */
+  inputDocuments?: InputDocumentRef[];
+}
+
+// --- Attached documents ---------------------------------------------------
+
+/**
+ * How a document is handled. `pdf` and `text` have canonical text, read page
+ * by page; `pdf` and `image` have page images; `data` is never read by a
+ * model, only by computation scripts.
+ */
+export type DocumentKind = "pdf" | "text" | "image" | "data";
+
+/** One heading of a document, and the page it is on. */
+export interface DocumentOutlineItem {
+  title: string;
+  /** 1-based. */
+  page: number;
+  /** 1 for a top-level heading. */
+  level: number;
+}
+
+/**
+ * A document attached to a conversation: one record per conversation it is
+ * in. The bytes and the canonical text are in the file store, once per
+ * content (`repositories/documentsRepo.ts`), so that a fork, or the same file
+ * uploaded twice, costs one more record and nothing else.
+ *
+ * A record never changes once the document is attached, and a document is
+ * never detached: what the models could read is as append-only as the ledger.
+ */
+export interface StoredDocument {
+  _id: string;
+  /** The user who uploaded it. */
+  userId: string;
+  /** Absent until the upload is attached to a problem or a follow-up. */
+  conversationId?: string;
+  ledgerId?: string;
+  /** The `problem_followup` entry it came with; absent for the initial problem. */
+  attachedEntryId?: string;
+  attachedAt?: Date;
+  /** File name as uploaded, without any directory. */
+  name: string;
+  kind: DocumentKind;
+  mimeType: string;
+  /** Size of the original file in bytes. */
+  size: number;
+  /** SHA-256 of the original file, in hexadecimal. */
+  sha256: string;
+  /** Pages of canonical text or of images. 0 for `data`. */
+  pageCount: number;
+  /** Characters of canonical text over all pages. 0 for `image` and `data`. */
+  textChars: number;
+  outline: DocumentOutlineItem[];
+  /** False for an image, and for a PDF of scanned pages: only page images can be read. */
+  hasTextLayer: boolean;
+  /**
+   * What produced the canonical text, and in which version, e.g.
+   * `pymupdf-1.26.3/text-v1`. Part of the key of the stored pages, so that a
+   * later version never changes the text of a document already attached.
+   */
+  extractor: string;
+  createdAt: Date;
+}
+
+/** Canonical text of one page of a document. */
+export interface DocumentPage {
+  /** 1-based. */
+  page: number;
+  text: string;
+}
+
+/** The image of one page as it was delivered to a model. */
+export interface DocumentPageImage {
+  mimeType: string;
+  /** SHA-256 of `data`. */
+  sha256: string;
+  data: Buffer;
+}
+
+/** One delivery of document content to a model. */
+export interface DocumentAccess {
+  documentId: string;
+  /**
+   * `text`: canonical text of pages `fromPage`..`toPage`. `page_image`: the
+   * image of page `fromPage`. `search`: snippets of the pages in `pages`,
+   * returned for `query`.
+   */
+  kind: "text" | "page_image" | "search";
+  fromPage?: number;
+  toPage?: number;
+  query?: string;
+  /** Pages a search showed snippets of. Empty when it found nothing. */
+  pages?: number[];
+  /** SHA-256 of the exact text, or image bytes, delivered to the model. */
+  contentSha256: string;
+  /** The agent that received the content. */
+  agent: LedgerEntryTool;
+}
+
+/** A document mounted as a file in the sandbox for the scripts of an entry. */
+export interface InputDocumentRef {
+  documentId: string;
+  /** Name of the file in the directory `SOLVER_INPUTS_DIR`. */
+  fileName: string;
+  sha256: string;
+  size: number;
 }
 
 export interface LedgerEntry {

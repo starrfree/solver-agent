@@ -42,9 +42,30 @@ export const fetchArtifactFileHandler: ToolHandler = async (
 
     const url = `/api/conversations/${ctx.conversation._id}/files/${file._id}`;
     const isImage = file.mimeType.startsWith("image/");
-    const dataUrl = `data:${file.mimeType};base64,${file.data.toString("base64")}`;
+
+    if (!isImage && file.size > MAX_INLINE_BASE64_BYTES) {
+      return JSON.stringify({
+        ok: true,
+        fileId: file._id,
+        name: file.name,
+        mimeType: file.mimeType,
+        size: file.size,
+        url,
+        contentDelivered: "url_only",
+        reason: `File is ${file.size} bytes; exceeds inline limit of ${MAX_INLINE_BASE64_BYTES}. Reference it by URL instead.`,
+      });
+    }
+
+    const data = await filesRepo.readData(file);
+    if (!data) {
+      return JSON.stringify({
+        ok: false,
+        error: `The content of file ${args.fileId} is no longer stored.`,
+      });
+    }
 
     if (isImage) {
+      const dataUrl = `data:${file.mimeType};base64,${data.toString("base64")}`;
       ctx.extraInputItems.push({
         type: "message",
         role: "user",
@@ -73,19 +94,6 @@ export const fetchArtifactFileHandler: ToolHandler = async (
       });
     }
 
-    if (file.size > MAX_INLINE_BASE64_BYTES) {
-      return JSON.stringify({
-        ok: true,
-        fileId: file._id,
-        name: file.name,
-        mimeType: file.mimeType,
-        size: file.size,
-        url,
-        contentDelivered: "url_only",
-        reason: `File is ${file.size} bytes; exceeds inline limit of ${MAX_INLINE_BASE64_BYTES}. Reference it by URL instead.`,
-      });
-    }
-
     return JSON.stringify({
       ok: true,
       fileId: file._id,
@@ -94,7 +102,7 @@ export const fetchArtifactFileHandler: ToolHandler = async (
       size: file.size,
       url,
       contentDelivered: "base64",
-      base64: file.data.toString("base64"),
+      base64: data.toString("base64"),
     });
   } catch (err) {
     logger.error({ err, fileId: args.fileId }, "fetch_artifact_file failed");

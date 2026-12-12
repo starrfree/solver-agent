@@ -2,6 +2,11 @@ sympy>=1.13
 numpy>=2.0
 scipy>=1.13
 matplotlib>=3.9
+# Converts the PDFs that users attach to a problem: text of each page, and
+# pages as images (python/convert_pdf.py). Licensed under the AGPL, like this
+# repository. Kept below version 2, which also installs a layout-analysis
+# model and its runtime (onnxruntime); nothing here uses them.
+pymupdf>=1.24,<2
 # Calabi-Yau Analyst sub-agent. The pip package is pure Python; its native
 # solvers (PALP, TOPCOM, normaliz, CGAL) must come from the CYTools conda
 # environment (see README "Calabi-Yau Analyst / CYTools"). The sub-agent

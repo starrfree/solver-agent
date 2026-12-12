@@ -12,16 +12,27 @@
  */
 import type { LedgerEntryStatus, LedgerEntryType } from "../db/types";
 import {
+  describeDocumentAccess,
+  DOCUMENT_KIND_LABELS,
+  documentCoverageSummary,
   formatDate,
   formatDuration,
+  QUOTE_CHECK_LABELS,
   ROLE_LABELS,
   STATUS_LABELS,
   TOOL_LABELS,
   TYPE_LABELS,
+  wasConverted,
 } from "./labels";
 import { escapeLatex, markdownToLatex, verbatimBlock } from "./markdownToLatex";
 import { STATUS_COLOR_HEX, TYPE_COLOR_HEX, UI_COLOR_HEX } from "./palette";
-import type { ExportDocument, ExportEntry, ExportFile } from "./types";
+import type {
+  ExportAttachedDocument,
+  ExportDocument,
+  ExportDocumentRef,
+  ExportEntry,
+  ExportFile,
+} from "./types";
 
 const TYPE_COLORS: Record<LedgerEntryType, string> = {
   assumption: "typeAssumption",
@@ -31,6 +42,8 @@ const TYPE_COLORS: Record<LedgerEntryType, string> = {
   numerical_computation: "typeNumerical",
   cy_analyst_computation: "typeCy",
   reference_lookup: "typeReference",
+  document_read: "typeDocumentRead",
+  document_lookup: "typeDocumentLookup",
   verification: "typeVerification",
   correction: "typeCorrection",
   final_answer: "typeFinal",
@@ -550,6 +563,137 @@ function renderVerification(entry: ExportEntry): string[] {
   return [blockCard(color, title, parts.join("\n\n\\medskip\n\n"), "fonttitle=\\sffamily\\bfseries\\small")];
 }
 
+/** Ids of the attached documents of the document being rendered (set by `renderLatex`). */
+let knownDocuments = new Set<string>();
+
+/** The name of an attached document, linked to its card in the Documents section. */
+function documentRef(ref: ExportDocumentRef): string {
+  const name = `\\textsf{${escapeLatex(ref.name)}}`;
+  return knownDocuments.has(ref.id) ? `\\hyperref[doc:${idLabel(ref.id)}]{${name}}` : name;
+}
+
+function hashNote(sha256: string): string {
+  return `{\\color{muted}\\scriptsize sha256 \\mono{${escapeLatex(sha256)}}}`;
+}
+
+/** The blocks of an entry that say what its agent was given from the documents. */
+function renderDocumentBlocks(entry: ExportEntry): string[] {
+  const out: string[] = [];
+  const color = TYPE_COLORS.document_read;
+  if (entry.attachedDocuments && entry.attachedDocuments.length > 0) {
+    out.push(
+      blockCard(color, "Documents attached", entry.attachedDocuments.map(documentRef).join(", ")),
+    );
+  }
+  if (entry.documentReadUnfinished) {
+    out.push(
+      noteCard(
+        "statusPending",
+        "\\textcolor{muted}{\\sffamily\\bfseries Unfinished work.} The work these pages were read for did not complete (it was paused, or it failed). They are recorded because a model was given them.",
+      ),
+    );
+  }
+  if (entry.documentPurpose) out.push(blockCard(color, "Purpose", md(entry.documentPurpose)));
+
+  if (entry.documentFindings) {
+    const lookup = TYPE_COLORS.document_lookup;
+    if (entry.documentFindings.length === 0) {
+      out.push(
+        blockCard(
+          lookup,
+          "Passages reported",
+          entry.documentFound === false
+            ? "{\\color{muted}The Document Reader reported that the documents do not contain what was asked for.}"
+            : "{\\color{muted}No passage was reported.}",
+        ),
+      );
+    } else {
+      const items = entry.documentFindings.map((f) => {
+        const check = QUOTE_CHECK_LABELS[f.quoteCheck] ?? "Not checked";
+        const parts = [
+          `\\item ${documentRef({ id: f.documentId, name: f.documentName })}, p.~${f.page} ${badge(f.verified ? "verdictGood" : "statusPending", check)}`,
+        ];
+        if (f.quote) parts.push(`\\begin{mdquote}${escapeLatex(f.quote)}\\end{mdquote}`);
+        if (f.comment) parts.push(md(f.comment));
+        return parts.join("\n");
+      });
+      out.push(
+        blockCard(
+          lookup,
+          "Passages reported",
+          `{\\color{muted}\\small Each quote was looked for by the server, not by a model, in the stored text of the page cited.}\n\\begin{itemize}\n${items.join("\n")}\n\\end{itemize}`,
+        ),
+      );
+    }
+  }
+
+  if (entry.documentAccesses && entry.documentAccesses.length > 0) {
+    const items = entry.documentAccesses.map(
+      (a) =>
+        `\\item ${documentRef({ id: a.documentId, name: a.documentName })}: ${escapeLatex(describeDocumentAccess(a))} {\\color{muted}(${escapeLatex(TOOL_LABELS[a.agent])})}${
+          a.imagePath ? `, \\url{${a.imagePath}}` : ""
+        }\\\\ ${hashNote(a.contentSha256)}`,
+    );
+    out.push(
+      blockCard(
+        color,
+        "Given from the documents",
+        `\\begin{itemize}\n${items.join("\n")}\n\\end{itemize}`,
+      ),
+    );
+  }
+
+  if (entry.inputDocuments && entry.inputDocuments.length > 0) {
+    const items = entry.inputDocuments.map(
+      (d) =>
+        `\\item ${documentRef({ id: d.documentId, name: d.documentName })} as \\mono{${escapeLatex(d.fileName)}} {\\color{muted}(${d.size} bytes)}\\\\ ${hashNote(d.sha256)}`,
+    );
+    out.push(
+      blockCard(
+        color,
+        "Files given to the code",
+        `{\\color{muted}\\small Placed in the sandbox, read-only. The model saw of them only what the code printed.}\n\\begin{itemize}\n${items.join("\n")}\n\\end{itemize}`,
+      ),
+    );
+  }
+  return out;
+}
+
+function documentCard(d: ExportAttachedDocument): string {
+  const facts = [
+    DOCUMENT_KIND_LABELS[d.kind],
+    `${d.size} bytes`,
+    d.kind === "pdf" || d.kind === "text" ? `${d.pageCount} page${d.pageCount === 1 ? "" : "s"}` : "",
+    d.kind === "pdf" && !d.hasTextLayer ? "no text layer (pages can only be viewed)" : "",
+  ].filter(Boolean);
+  const rows: string[] = [
+    metaRow("Document id", `\\mono{${escapeLatex(d.id)}}`),
+    metaRow("File", escapeLatex(facts.join(", "))),
+    metaRow(
+      "Attached",
+      `${escapeLatex(formatDate(d.attachedAt))}, ${
+        d.attachedEntryId ? `with the follow-up ${entryRef(d.attachedEntryId)}` : "with the problem statement"
+      }`,
+    ),
+    metaRow("SHA-256", `\\mono{\\scriptsize ${escapeLatex(d.sha256)}}`),
+  ];
+  if (wasConverted(d)) rows.push(metaRow("Converted by", `\\mono{${escapeLatex(d.extractor)}}`));
+  rows.push(metaRow("Given to models", escapeLatex(documentCoverageSummary(d))));
+  const files = [
+    d.originalPath ? `original \\url{${d.originalPath}}` : "",
+    d.pagesPath ? `text of the pages \\url{${d.pagesPath}}` : "",
+    ...d.pageImages.map((image) => `image of p.~${image.page} \\url{${image.path}}`),
+  ].filter(Boolean);
+  if (files.length > 0) rows.push(metaRow("In the bundle", files.join("\\newline ")));
+  const title = `${escapeLatex(d.name)}`;
+  return [
+    `\\phantomsection\\label{doc:${idLabel(d.id)}}`,
+    `\\begin{tcolorbox}[headercard=${TYPE_COLORS.document_read}, title={${title}}]`,
+    `\\begin{metatable}\n${rows.join("\n")}\n\\end{metatable}`,
+    "\\end{tcolorbox}",
+  ].join("\n");
+}
+
 function headerCard(entry: ExportEntry, index: number): string {
   const typeColor = TYPE_COLORS[entry.type];
   const inactive = entry.status === "rejected" || entry.status === "superseded";
@@ -614,6 +758,7 @@ function renderEntry(entry: ExportEntry, index: number): string {
   }
   blocks.push(...renderComputation(entry));
   blocks.push(...renderVerification(entry));
+  blocks.push(...renderDocumentBlocks(entry));
   if (entry.extraDetails) {
     blocks.push(codeCard("Other details", JSON.stringify(entry.extraDetails, null, 2)));
   }
@@ -655,6 +800,7 @@ export function renderLatex(doc: ExportDocument): string {
     }
   }
   resolveFile = (id) => files.get(id);
+  knownDocuments = new Set(doc.documents.map((d) => d.id));
   const counts = {
     accepted: doc.entries.filter((e) => e.status === "accepted").length,
     rejected: doc.entries.filter((e) => e.status === "rejected").length,
@@ -757,9 +903,25 @@ export function renderLatex(doc: ExportDocument): string {
   for (const p of doc.prompts) {
     const title = `${p.index === 0 ? "Problem statement" : `Follow-up ${p.index}`}\\hfill{\\mdseries\\footnotesize ${escapeLatex(formatDate(p.createdAt))}}`;
     out.push(`\\begin{tcolorbox}[promptcard, title={${title}}]`, md(p.content), "\\end{tcolorbox}", "");
+    if (p.documents && p.documents.length > 0) {
+      out.push(
+        `{\\small\\color{muted}Documents attached: ${p.documents.map(documentRef).join(", ")}.}`,
+        "",
+      );
+    }
   }
 
-  // 3. Ledger -------------------------------------------------------------
+  // 3. Documents ----------------------------------------------------------
+  if (doc.documents.length > 0) {
+    out.push("\\section{Documents}", "");
+    out.push(
+      "The files attached to this conversation. A model sees a document only through a tool call, and every call is recorded on an entry of the ledger: the pages listed here are all that any model was given. The original files, the stored text of their pages and the page images that were given are in the \\mono{documents/} folder of the bundle.",
+      "",
+    );
+    for (const d of doc.documents) out.push(documentCard(d), "");
+  }
+
+  // 4. Ledger -------------------------------------------------------------
   out.push("\\section{Ledger}", "");
   out.push(
     `${doc.entries.length} entries in chronological order. Each entry opens with a card giving its type, the agent that produced it, its status, the reasoning speed it was produced under and the earlier entries it depends on (hyperlinked), followed by its content, code, output and verdicts. Rejected and superseded entries are kept in place and marked: they are part of the record and show how the solution was corrected.`,

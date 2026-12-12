@@ -5,10 +5,11 @@
  * 2026-08-18 audit of the agent loops:
  *
  *   1. Matrix invariants: every (speed, role) resolves to a provider/model/
- *      effort; roles that depend on OpenAI-hosted web_search stay on OpenAI;
- *      every configured model has a pricing entry.
- *   2. webSearch flag is silently DROPPED by the Claude, HuggingFace and Gemini
- *      back-ends (documented behavior — this check makes the silence visible).
+ *      effort; roles that depend on hosted web search stay on OpenAI or
+ *      Claude; every configured model has a pricing entry.
+ *   2. webSearch flag maps to Anthropic's web tools on Claude and is silently
+ *      DROPPED by the HuggingFace and Gemini back-ends (documented behavior —
+ *      this check makes the silence visible).
  *   3. HuggingFace: an assistant turn carrying BOTH text and tool_calls is
  *      split into two assistant messages and the sanitizer reorders the text
  *      AFTER the tool result (chronology loss).
@@ -150,6 +151,7 @@ const ROLES: ReasoningRole[] = [
   "computation",
   "cy_analyst",
   "reference_seeker",
+  "document_reader",
   "proof_narrator",
   "side_talk",
 ];
@@ -173,20 +175,21 @@ function checkMatrices(): void {
     report("PASS", "pricing coverage", "Every model in MODEL_MATRIX has a pricing entry");
   }
 
-  // Roles that functionally require the OpenAI back-end (hosted web_search).
+  // Roles that functionally require a back-end with hosted web tools.
+  const WEB_CAPABLE: string[] = ["openai", "claude"];
   for (const speed of SPEEDS) {
     for (const role of ["reference_seeker", "side_talk"] as ReasoningRole[]) {
       const provider = providerFor(speed, role);
-      if (provider !== "openai") {
+      if (!WEB_CAPABLE.includes(provider)) {
         report(
           "ISSUE",
           "web_search provider coupling",
-          `(${speed}, ${role}) routed to '${provider}' but this role uses the OpenAI-hosted web_search tool, which the ${provider} back-end silently drops`,
+          `(${speed}, ${role}) routed to '${provider}' but this role uses hosted web search, which the ${provider} back-end silently drops`,
         );
       }
     }
   }
-  report("PASS", "web_search provider coupling", "reference_seeker and side_talk are on OpenAI for all speeds (checked)");
+  report("PASS", "web_search provider coupling", "reference_seeker and side_talk are on a web-capable provider (OpenAI or Claude) for all speeds (checked)");
 
   // Provider-specific tests (clientAudit.test.ts, subAgentLoop.test.ts) pin
   // their own routing via llmClient.overrideRoutingForTests, so re-routing
@@ -216,14 +219,19 @@ async function checkWebSearchDrop(): Promise<void> {
   );
   hg.restore();
 
-  if (!claudeHasSearch && !hfHasSearch && !geminiHasSearch) {
+  if (claudeHasSearch) {
+    report("PASS", "webSearch on Claude", "`webSearch: true` adds Anthropic's server-side web_search / web_fetch tools to the wire body");
+  } else {
+    report("ISSUE", "webSearch on Claude", "`webSearch: true` produced no web_search tool in the Claude wire body");
+  }
+  if (!hfHasSearch && !geminiHasSearch) {
     report(
       "INFO",
-      "webSearch on non-OpenAI",
-      "Confirmed: `webSearch: true` is silently dropped by the Claude, HF and Gemini back-ends (no search tool in the wire body). Any role that relies on it must stay on OpenAI — enforced only by comments today.",
+      "webSearch on HF / Gemini",
+      "Confirmed: `webSearch: true` is silently dropped by the HF and Gemini back-ends (no search tool in the wire body). Any role that relies on it must stay on OpenAI or Claude.",
     );
   } else {
-    report("PASS", "webSearch on non-OpenAI", "A search tool surfaced in the non-OpenAI body (unexpected)");
+    report("PASS", "webSearch on HF / Gemini", "A search tool surfaced in the HF / Gemini body (unexpected)");
   }
 }
 

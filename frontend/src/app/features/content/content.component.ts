@@ -14,6 +14,7 @@ import { Router } from "@angular/router";
 
 import { ApiService } from "../../core/api/api.service";
 import {
+  AttachedDocument,
   ConversationMessage,
   LedgerEntry,
   ReasoningSpeed,
@@ -27,7 +28,8 @@ import { SpinnerComponent } from "../../shared/spinner.component";
 import { StatusPillComponent } from "../../shared/status-pill.component";
 import { AgentActivityComponent } from "./agent-activity.component";
 import { ChatMessageComponent } from "./chat-message.component";
-import { ComposerComponent } from "./composer.component";
+import { ComposerComponent, ComposerMessage } from "./composer.component";
+import { DocumentsViewComponent } from "./documents-view.component";
 import { ForkDialogComponent } from "./fork-dialog.component";
 import { LedgerEntryCardComponent } from "./ledger-entry-card.component";
 import { ProofGraphComponent } from "./proof-graph.component";
@@ -36,7 +38,7 @@ import { SideTalkComponent } from "./side-talk.component";
 import { UsageMeterComponent } from "./usage-meter.component";
 
 /** Which primary view the content area is showing. */
-type ContentView = "timeline" | "solution" | "graph";
+type ContentView = "timeline" | "solution" | "graph" | "documents";
 
 /** Extract `filename="..."` from a `Content-Disposition: attachment` header. */
 function parseAttachmentFileName(header: string | null): string | null {
@@ -64,6 +66,8 @@ interface TimelineMessageItem {
   id: string;
   ts: string;
   message: ConversationMessage;
+  /** The documents attached with the message. */
+  documents: AttachedDocument[];
 }
 
 interface TimelineEntryItem {
@@ -83,6 +87,7 @@ type TimelineItem = TimelineMessageItem | TimelineEntryItem;
     ChatMessageComponent,
     LedgerEntryCardComponent,
     ComposerComponent,
+    DocumentsViewComponent,
     EmptyStateComponent,
     ForkDialogComponent,
     IconComponent,
@@ -118,6 +123,7 @@ export class ContentComponent implements AfterViewChecked {
   readonly error = this.store.selectedError;
   readonly activeAgents = this.store.activeAgents;
   readonly usage = this.store.usage;
+  readonly documents = this.store.documents;
   readonly reasoningSpeed = this.store.selectedReasoningSpeed;
   readonly cyAnalyst = this.store.selectedCyAnalyst;
   readonly referenceSeeker = this.store.selectedReferenceSeeker;
@@ -126,6 +132,7 @@ export class ContentComponent implements AfterViewChecked {
   readonly isFailed = computed(() => this.conversation()?.status === "failed");
 
   readonly timeline = computed<TimelineItem[]>(() => {
+    const documentsById = this.store.documentsById();
     const items: TimelineItem[] = [
       ...this.messages().map(
         (m): TimelineMessageItem => ({
@@ -133,6 +140,9 @@ export class ContentComponent implements AfterViewChecked {
           id: m._id,
           ts: m.createdAt,
           message: m,
+          documents: (m.documentIds ?? [])
+            .map((documentId) => documentsById.get(documentId))
+            .filter((doc): doc is AttachedDocument => doc !== undefined),
         }),
       ),
       ...this.entries().map(
@@ -175,6 +185,7 @@ export class ContentComponent implements AfterViewChecked {
   readonly viewMode = signal<ContentView>("timeline");
   readonly reasoningOpen = computed(() => this.viewMode() === "solution");
   readonly graphOpen = computed(() => this.viewMode() === "graph");
+  readonly documentsOpen = computed(() => this.viewMode() === "documents");
   readonly sideTalkOpen = signal(false);
   readonly sideTalkWidth = signal(560);
   readonly conversationId = computed(() => this.conversation()?._id ?? null);
@@ -245,6 +256,16 @@ export class ContentComponent implements AfterViewChecked {
       });
     });
 
+    // A document asked for from a message or from an entry's artifacts: show
+    // the Documents view, which then moves to that document and page.
+    effect(() => {
+      if (!this.store.documentFocus()) return;
+      untracked(() => {
+        this.viewMode.set("documents");
+        this.sideTalkOpen.set(false);
+      });
+    });
+
     effect(() => {
       this.timeline();
       this.activeAgents();
@@ -271,8 +292,13 @@ export class ContentComponent implements AfterViewChecked {
     }
   }
 
-  onSend(content: string): void {
-    this.store.sendMessage(content);
+  onSend(message: ComposerMessage): void {
+    this.store.sendMessage(message.content, message.documentIds);
+  }
+
+  /** Shows a document in the Documents view. */
+  onOpenDocument(documentId: string): void {
+    this.store.showDocument(documentId);
   }
 
   onPause(): void {
@@ -363,6 +389,20 @@ export class ContentComponent implements AfterViewChecked {
   toggleGraph(): void {
     this.viewMode.update((v) => (v === "graph" ? "timeline" : "graph"));
     if (this.viewMode() !== "timeline") this.sideTalkOpen.set(false);
+  }
+
+  toggleDocuments(): void {
+    this.viewMode.update((v) => (v === "documents" ? "timeline" : "documents"));
+    if (this.viewMode() !== "timeline") this.sideTalkOpen.set(false);
+  }
+
+  /**
+   * From the Documents view: go back to the timeline and show the entry that
+   * recorded a read. The timeline is drawn again first, hence the delay.
+   */
+  onDocumentEntry(id: string): void {
+    this.viewMode.set("timeline");
+    setTimeout(() => this.onJumpTo(id), 60);
   }
 
   toggleSideTalk(): void {

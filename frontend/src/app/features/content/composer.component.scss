@@ -10,7 +10,7 @@
 .wrap {
   position: relative;
   display: flex;
-  align-items: end;
+  flex-direction: column;
   gap: 8px;
   padding: 10px 10px 10px 14px;
   border-radius: var(--sa-radius-lg);
@@ -27,6 +27,44 @@
 
   &.disabled {
     opacity: 0.7;
+  }
+
+  &.drag-over {
+    border-color: var(--sa-accent);
+    border-style: dashed;
+    background: var(--sa-accent-soft);
+  }
+}
+
+.row {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.attach-btn {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  border: 1px solid var(--sa-border);
+  background: var(--sa-surface);
+  color: var(--sa-text-muted);
+  transition:
+    border-color var(--sa-transition-fast),
+    color var(--sa-transition-fast);
+
+  &:hover:not(:disabled) {
+    border-color: var(--sa-accent);
+    color: var(--sa-text);
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 }
 

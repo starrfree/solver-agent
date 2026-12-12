@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, computed, input } from "@angular/core";
 
 import { LedgerEntry } from "../../../core/api/dto";
+import { entryDetailsBody } from "../../../core/utils/documents";
 import { CopyButtonComponent } from "../../../shared/copy-button.component";
 import { MarkdownComponent } from "../../../shared/markdown.component";
 import { StatusPillComponent } from "../../../shared/status-pill.component";
@@ -118,10 +119,8 @@ export class EntryContentTabComponent {
   readonly entry = input<LedgerEntry | null>(null);
 
   readonly detailsBody = computed(() => {
-    const details = this.entry()?.content.details;
-    if (!details) return "";
-    if (typeof details["body"] === "string") return details["body"];
-    return formatDetails(details);
+    const entry = this.entry();
+    return entry ? entryDetailsBody(entry) : "";
   });
 
   readonly copyValue = computed(() => {
@@ -134,17 +133,4 @@ export class EntryContentTabComponent {
     if (e.content.finalAnswer) parts.push(`Final answer:\n${e.content.finalAnswer}`);
     return parts.join("\n\n");
   });
-}
-
-function formatDetails(details: Record<string, unknown>): string {
-  const lines: string[] = [];
-  for (const [key, value] of Object.entries(details)) {
-    if (value === null || value === undefined) continue;
-    const valStr =
-      typeof value === "string"
-        ? value
-        : "```json\n" + JSON.stringify(value, null, 2) + "\n```";
-    lines.push(`**${key}:** ${valStr}`);
-  }
-  return lines.join("\n\n");
 }

@@ -1,7 +1,9 @@
 import { isAbort } from "../agents/openaiClient";
-import { ComputationResult } from "../agents/symbolicAgent";
+import { ComputationInputs, ComputationResult } from "../agents/symbolicAgent";
 import { runSymbolicAgent } from "../agents/symbolicAgent";
 import { LedgerEntry, LedgerEntryArtifact, ReasoningSpeed } from "../db/types";
+import { expandDocumentReads } from "../documents/access";
+import { resolveInputDocuments, type SandboxInputs } from "../documents/inputFiles";
 import { eventBus, trackAgentActivity } from "../events/eventBus";
 import { filesRepo } from "../repositories/filesRepo";
 import { ledgerRepo } from "../repositories/ledgerRepo";
@@ -11,9 +13,21 @@ import { ToolContext, ToolHandler } from "./types";
 interface ComputeArgs {
   task: string;
   dependsOn: string[];
+  /** Attached files to place in the sandbox; only the compute tools have it. */
+  inputDocumentIds?: string[];
 }
 
-export function buildComputationContext(deps: LedgerEntry[]): string {
+/**
+ * The entries a computation or lookup depends on, as text for a sub-agent
+ * that has no access to the ledger.
+ * @param documentTexts the passages that 'document_read' entries recorded
+ *   (`expandDocumentReads`). Such an entry only names pages; a sub-agent
+ *   cannot go and read them, so the text itself is included.
+ */
+export function buildComputationContext(
+  deps: LedgerEntry[],
+  documentTexts: ReadonlyMap<string, string> = new Map(),
+): string {
   if (deps.length === 0) return "";
   return deps
     .map((d) => {
@@ -21,7 +35,11 @@ export function buildComputationContext(deps: LedgerEntry[]): string {
         d.content.details && Object.keys(d.content.details).length > 0
           ? `\n  details: ${JSON.stringify(d.content.details)}`
           : "";
-      return `[${d._id}] type=${d.type} status=${d.status} :: ${d.content.summary}${detailsStr}`;
+      const documentText = documentTexts.get(d._id);
+      const documentStr = documentText
+        ? `\n  document text recorded by this entry:\n${documentText}`
+        : "";
+      return `[${d._id}] type=${d.type} status=${d.status} :: ${d.content.summary}${detailsStr}${documentStr}`;
     })
     .join("\n");
 }
@@ -32,16 +50,33 @@ const COMPUTATION_TOOL_ENTRY = {
   numerical_compute: { type: "numerical_computation", tool: "numerical" },
   cy_analyst_compute: { type: "cy_analyst_computation", tool: "cy_analyst" },
   seek_references: { type: "reference_lookup", tool: "reference_seeker" },
+  consult_documents: { type: "document_lookup", tool: "document_reader" },
 } as const;
+
+/** The tools whose code runs in the sandbox, and can therefore be given files. */
+const TOOLS_WITH_INPUT_FILES: ReadonlySet<string> = new Set([
+  "symbolic_compute",
+  "numerical_compute",
+  "cy_analyst_compute",
+]);
+
+/** What a sub-agent is started with by {@link makeComputationHandler}. */
+export interface ComputationRunnerArgs {
+  task: string;
+  context?: string;
+  reasoningSpeed: ReasoningSpeed;
+  signal?: AbortSignal;
+  /** Attached files for the code, when the tool was given `inputDocumentIds`. */
+  inputs?: ComputationInputs;
+}
 
 export function makeComputationHandler(
   toolName: keyof typeof COMPUTATION_TOOL_ENTRY,
-  runner: (args: {
-    task: string;
-    context?: string;
-    reasoningSpeed: ReasoningSpeed;
-    signal?: AbortSignal;
-  }) => Promise<ComputationResult>,
+  /**
+   * Starts the sub-agent. The second argument is for a sub-agent that works
+   * on the conversation itself (the Document Reader); the others ignore it.
+   */
+  runner: (args: ComputationRunnerArgs, ctx: ToolContext) => Promise<ComputationResult>,
 ): ToolHandler {
   const { type: entryType, tool: entryTool } = COMPUTATION_TOOL_ENTRY[toolName];
 
@@ -61,7 +96,15 @@ export function makeComputationHandler(
         args.dependsOn && args.dependsOn.length > 0
           ? await ledgerRepo.findEntries(ctx.ledger._id, args.dependsOn)
           : [];
-      const context = buildComputationContext(deps);
+      const context = buildComputationContext(
+        deps,
+        await expandDocumentReads(ctx.conversation._id, deps),
+      );
+      // A refused file (unknown id, a PDF, too large) throws here, before
+      // anything runs; the message reaches the model through the catch below.
+      const inputs: SandboxInputs | null = TOOLS_WITH_INPUT_FILES.has(toolName)
+        ? await resolveInputDocuments(ctx.conversation._id, args.inputDocumentIds)
+        : null;
       const result = await trackAgentActivity(
         {
           ledgerId: ctx.ledger._id,
@@ -69,12 +112,16 @@ export function makeComputationHandler(
           tool: entryTool,
         },
         () =>
-          runner({
-            task: args.task,
-            reasoningSpeed: ctx.reasoningSpeed,
-            ...(context ? { context } : {}),
-            ...(ctx.signal ? { signal: ctx.signal } : {}),
-          }),
+          runner(
+            {
+              task: args.task,
+              reasoningSpeed: ctx.reasoningSpeed,
+              ...(context ? { context } : {}),
+              ...(ctx.signal ? { signal: ctx.signal } : {}),
+              ...(inputs ? { inputs: { files: inputs.files, note: inputs.note } } : {}),
+            },
+            ctx,
+          ),
       );
 
       const entry = await ledgerRepo.appendEntry({
@@ -89,6 +136,7 @@ export function makeComputationHandler(
             result: result.result,
             error: result.error,
             status: result.status,
+            ...(result.extraDetails ?? {}),
           },
         },
         tool: entryTool,
@@ -98,6 +146,12 @@ export function makeComputationHandler(
           ...(result.stderr ? { stderr: result.stderr } : {}),
           ...(result.durationMs !== undefined ? { durationMs: result.durationMs } : {}),
           openaiResponseIds: result.openaiResponseIds,
+          // Which attached files the code could load, and which pages a
+          // Document Reader was given: both part of what the models saw.
+          ...(inputs ? { inputDocuments: inputs.refs } : {}),
+          ...(result.documentAccesses?.length
+            ? { documentAccesses: result.documentAccesses }
+            : {}),
         },
         reasoningSpeed: ctx.reasoningSpeed,
       });
@@ -157,6 +211,8 @@ export function makeComputationHandler(
         result: result.result,
         summary: result.summary,
         error: result.error,
+        ...(result.extraDetails ?? {}),
+        ...(inputs ? { inputFiles: inputs.refs.map((r) => r.fileName) } : {}),
         artifacts: fileRefs.map((a) => ({
           fileId: a.fileId ?? null,
           name: a.name,

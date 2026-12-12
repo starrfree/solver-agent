@@ -1,6 +1,10 @@
 import { env } from "../config/env";
 import { ReasoningSpeed } from "../db/types";
-import { ComputationResult, runComputationSubAgent } from "./symbolicAgent";
+import {
+  ComputationInputs,
+  ComputationResult,
+  runComputationSubAgent,
+} from "./symbolicAgent";
 import { CY_ANALYST_AGENT_PROMPT } from "./systemPrompts";
 
 export async function runCyAnalystAgent(input: {
@@ -8,6 +12,7 @@ export async function runCyAnalystAgent(input: {
   context?: string;
   reasoningSpeed: ReasoningSpeed;
   signal?: AbortSignal;
+  inputs?: ComputationInputs;
 }): Promise<ComputationResult> {
   return runComputationSubAgent({
     instructions: CY_ANALYST_AGENT_PROMPT,
@@ -19,5 +24,6 @@ export async function runCyAnalystAgent(input: {
     pythonTimeoutMs: env.PYTHON_HEAVY_TIMEOUT_MS,
     ...(input.context !== undefined ? { context: input.context } : {}),
     ...(input.signal ? { signal: input.signal } : {}),
+    ...(input.inputs ? { inputs: input.inputs } : {}),
   });
 }

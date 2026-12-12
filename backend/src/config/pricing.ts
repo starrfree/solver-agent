@@ -4,7 +4,7 @@
  * cached input, output). Output tokens already include reasoning tokens, so
  * reasoning is billed once at the output rate.
  *
- * The defaults below reflect public list pricing (August 2026); they can be
+ * The defaults below reflect public list pricing (December 2026); they can be
  * overridden or extended at runtime via the `MODEL_PRICING_JSON` env var so a
  * rate change does not require a code edit.
  */
@@ -30,8 +30,16 @@ export interface UsageLike {
 }
 
 const DEFAULT_PRICING: Record<string, ModelPricing> = {
-  // GPT-6 Sol (developers.openai.com, Sep 2026), prompts <= 272K input tokens;
-  // above that the full request bills 2x input/cache and 1.5x output (not modeled).
+  // OpenAI flagship text models (developers.openai.com/api/docs/pricing, Dec
+  // 2026), Standard short-context rates. Prompts above ~272K input tokens bill
+  // higher on several GPT-6 models (not modeled). GPT-5 API models shut down
+  // 2026-12-11; their rows remain for older ledgers.
+  "gpt-6.3-astra": { input: 8, cachedInput: 0.4, output: 40 },
+  "gpt-6.2-astra": { input: 8, cachedInput: 0.4, output: 40 },
+  "gpt-6.2-sol": { input: 2, cachedInput: 0.1, output: 10 },
+  "gpt-6.1-terra": { input: 1, cachedInput: 0.05, output: 5 },
+  "gpt-6-luna": { input: 0.1, cachedInput: 0.01, output: 0.5 },
+  // Earlier GPT-6 / GPT-5 ids still seen in stored usage.
   "gpt-6-sol": { input: 2, cachedInput: 0.2, output: 10 },
   "gpt-5.6-sol": { input: 4, cachedInput: 0.4, output: 20 },
   "gpt-5.6-terra": { input: 2.5, cachedInput: 0.25, output: 15 },
@@ -39,6 +47,8 @@ const DEFAULT_PRICING: Record<string, ModelPricing> = {
   "gpt-5.4": { input: 2.5, cachedInput: 0.25, output: 15 },
   // Anthropic list pricing (platform.claude.com, Aug 2026). Cache reads bill
   // at 10% of input; the 1.25x/2x cache-write premiums are not modeled here.
+  // Fable 5.2 (Nov 2026 list price): cache reads bill at 2.5% of input.
+  "claude-fable-5-2": { input: 8, cachedInput: 0.2, output: 40 },
   "claude-fable-5": { input: 10, cachedInput: 1, output: 50 },
   "claude-opus-5-5": { input: 4, cachedInput: 0.2, output: 20 },
   "claude-sonnet-5-5": { input: 2, cachedInput: 0.2, output: 10 },
@@ -52,16 +62,18 @@ const DEFAULT_PRICING: Record<string, ModelPricing> = {
   // V4 Pro preview endpoint (superseded by the 0813 release above).
   "deepseek-ai/DeepSeek-V4-Pro:together": { input: 1.74, cachedInput: 0.2, output: 3.48 },
   "zai-org/GLM-5.2:together": { input: 1.4, cachedInput: 0.26, output: 4.4 },
-  // Google Gemini Developer API paid-tier list pricing (ai.google.dev, Sep
+  // Google Gemini Developer API paid-tier list pricing (ai.google.dev, Dec
   // 2026), text tokens, prompts <= 200k (Pro bills 2x/1.5x above 200k, not
-  // modeled). Output already includes thinking tokens. The 3.6-3.8 Flash rates
-  // are promotional through 2026-12-31 and double on 2027-01-01 — override via
+  // modeled). Output already includes thinking tokens. Flash 3.6–3.8 rates are
+  // promotional through 2026-12-31 and double on 2027-01-01 — override via
   // MODEL_PRICING_JSON when they change.
   "gemini-3.1-pro-preview": { input: 2, cachedInput: 0.2, output: 12 },
   "gemini-3.8-flash": { input: 0.75, cachedInput: 0.075, output: 3.75 },
   "gemini-3.7-flash": { input: 0.75, cachedInput: 0.075, output: 3.75 },
   "gemini-3.6-flash": { input: 0.75, cachedInput: 0.075, output: 3.75 },
   "gemini-3.5-flash": { input: 1.5, cachedInput: 0.15, output: 9 },
+  "gemini-3.5-flash-lite": { input: 0.3, cachedInput: 0.03, output: 2.5 },
+  "gemini-3.1-flash-lite": { input: 0.25, cachedInput: 0.025, output: 1.5 },
   "gemini-3-flash-preview": { input: 0.5, cachedInput: 0.05, output: 3 },
 };
 

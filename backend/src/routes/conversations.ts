@@ -1,6 +1,9 @@
 import { Router } from "express";
 import { z } from "zod";
 
+import { StoredDocument } from "../db/types";
+import { commitAttachment, DocumentIdsSchema, prepareAttachment } from "../documents/attach";
+import { deleteConversationDocuments } from "../documents/sweep";
 import { conversationRepo } from "../repositories/conversationRepo";
 import { filesRepo } from "../repositories/filesRepo";
 import { ledgerRepo } from "../repositories/ledgerRepo";
@@ -55,6 +58,8 @@ const CreateBody = z.object({
   title: z.string().min(1).optional(),
   reasoningSpeed: ReasoningSpeedSchema.optional(),
   additionalTools: AdditionalToolsSchema.optional(),
+  /** Uploads (`POST /api/documents`) to attach to the problem. */
+  documentIds: DocumentIdsSchema.optional(),
 });
 
 router.post(
@@ -64,6 +69,12 @@ router.post(
     if (!parsed.success) {
       throw new BadRequestError("Invalid body", parsed.error.issues);
     }
+    // Checked before anything is created: refused documents leave no
+    // conversation behind.
+    const uploads = await prepareAttachment(
+      parsed.data.userId,
+      parsed.data.documentIds ?? [],
+    );
     const { conversation, ledger } = await createConversationAndLedger({
       userId: parsed.data.userId,
       problemStatement: parsed.data.problemStatement,
@@ -71,11 +82,23 @@ router.post(
       reasoningSpeed: parsed.data.reasoningSpeed,
       additionalTools: parsed.data.additionalTools,
     });
+    let documents: StoredDocument[];
+    try {
+      documents = await commitAttachment(uploads, {
+        conversationId: conversation._id,
+        ledgerId: ledger._id,
+      });
+    } catch (err) {
+      await ledgerRepo.deleteById(ledger._id);
+      await conversationRepo.deleteById(conversation._id);
+      throw err;
+    }
 
     const userMessage = await conversationRepo.appendMessage({
       conversationId: conversation._id,
       role: "user",
       content: parsed.data.problemStatement,
+      documentIds: documents.map((d) => d._id),
     });
     eventBus.emit({
       type: "conversation.message.added",
@@ -262,6 +285,9 @@ router.delete(
       conversationRepo.deleteMessagesByConversation(id),
       sideTalkRepo.deleteByConversation(id),
       usageRepo.deleteByConversation(id),
+      // Attached documents go with the conversation; bytes that another
+      // conversation also holds stay.
+      deleteConversationDocuments(id),
     ]);
     await ledgerRepo.deleteById(conversation.ledgerId);
     await conversationRepo.deleteById(id);

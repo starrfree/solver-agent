@@ -32,7 +32,7 @@ if (process.env.RUN_LIVE !== "1") {
   process.exit(0);
 }
 
-const MODEL = "gpt-5.6-luna";
+const MODEL = "gpt-6.1-terra";
 
 const echoTool: FunctionTool = {
   type: "function",

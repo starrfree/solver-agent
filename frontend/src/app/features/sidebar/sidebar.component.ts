@@ -22,6 +22,13 @@ import {
   NewConversationPayload,
 } from "./new-conversation-dialog.component";
 
+/** The reason the server gave for refusing a request, if it gave one. */
+function serverMessage(err: unknown): string | null {
+  const message = (err as { error?: { error?: { message?: unknown } } } | null)?.error?.error
+    ?.message;
+  return typeof message === "string" && message.trim() !== "" ? message : null;
+}
+
 @Component({
   selector: "sa-sidebar",
   standalone: true,
@@ -83,12 +90,22 @@ export class SidebarComponent {
 
   createConversation(payload: NewConversationPayload): void {
     this.store
-      .createConversation(payload.problem, payload.reasoningSpeed, {
-        cyAnalyst: payload.cyAnalyst,
-        referenceSeeker: payload.referenceSeeker,
-      })
-      .subscribe((id) => {
-        void this.router.navigate(["/c", id]);
+      .createConversation(
+        payload.problem,
+        payload.reasoningSpeed,
+        {
+          cyAnalyst: payload.cyAnalyst,
+          referenceSeeker: payload.referenceSeeker,
+        },
+        payload.documentIds,
+      )
+      .subscribe({
+        next: (id) => {
+          void this.router.navigate(["/c", id]);
+        },
+        error: (err: unknown) => {
+          window.alert(serverMessage(err) ?? "The conversation could not be created.");
+        },
       });
     this.closeDialog();
   }

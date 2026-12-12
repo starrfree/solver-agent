@@ -57,6 +57,7 @@ export type UsageAgentRole =
   | "computation"
   | "cy_analyst"
   | "reference_seeker"
+  | "document_reader"
   | "proof_narrator"
   | "side_talk";
 
@@ -87,6 +88,8 @@ export interface ConversationMessage {
   role: ConversationRole;
   content: string;
   relatedEntries: string[];
+  /** Documents attached with this message. */
+  documentIds?: string[];
   createdAt: string;
 }
 
@@ -137,6 +140,8 @@ export type LedgerEntryType =
   | "numerical_computation"
   | "cy_analyst_computation"
   | "reference_lookup"
+  | "document_read"
+  | "document_lookup"
   | "verification"
   | "correction"
   | "final_answer"
@@ -151,6 +156,7 @@ export type LedgerEntryTool =
   | "numerical"
   | "cy_analyst"
   | "reference_seeker"
+  | "document_reader"
   | "step_verification"
   | "full_verification"
   | "user";
@@ -162,6 +168,7 @@ export type AgentTool =
   | "numerical"
   | "cy_analyst"
   | "reference_seeker"
+  | "document_reader"
   | "step_verification"
   | "full_verification"
   | "proof_narrator";
@@ -191,6 +198,102 @@ export interface LedgerEntryArtifacts {
   files?: LedgerEntryArtifact[];
   durationMs?: number;
   openaiResponseIds?: string[];
+  /** What this entry's agent was given from the attached documents. */
+  documentAccesses?: DocumentAccess[];
+  /** Attached files that were placed in the sandbox for this entry's code. */
+  inputDocuments?: InputDocumentRef[];
+}
+
+// --- Attached documents --------------------------------------------------
+
+/** How a document is handled: read as text and pages, viewed, or given to code. */
+export type DocumentKind = "pdf" | "text" | "image" | "data";
+
+export interface DocumentOutlineItem {
+  title: string;
+  page: number;
+  level: number;
+}
+
+/** A document attached to a conversation, or an upload waiting for its message. */
+export interface AttachedDocument {
+  _id: string;
+  name: string;
+  kind: DocumentKind;
+  mimeType: string;
+  /** Size of the original file, in bytes. */
+  size: number;
+  /** SHA-256 of the original file. */
+  sha256: string;
+  /** Pages of a PDF, or of a text file cut into pages; 1 for an image; 0 for a data file. */
+  pageCount: number;
+  textChars: number;
+  outline: DocumentOutlineItem[];
+  /** False for a scanned PDF, whose pages can only be viewed. */
+  hasTextLayer: boolean;
+  /** What converted the file into text, with its version. */
+  extractor: string;
+  conversationId?: string;
+  /** The follow-up entry the document came with; absent when it came with the problem. */
+  attachedEntryId?: string;
+  attachedAt?: string;
+  createdAt: string;
+}
+
+/**
+ * One time an agent was given content of a document. Recorded on the ledger
+ * entry of that agent's work; an agent has seen nothing of a document beyond
+ * what these records say.
+ */
+export interface DocumentAccess {
+  documentId: string;
+  /** Extracted text of pages; the picture of one page; or search excerpts. */
+  kind: "text" | "page_image" | "search";
+  fromPage?: number;
+  toPage?: number;
+  /** For a search: the query, and the pages whose excerpts were returned. */
+  query?: string;
+  pages?: number[];
+  /** Hash of exactly what was given. */
+  contentSha256: string;
+  agent: LedgerEntryTool;
+}
+
+export interface InputDocumentRef {
+  documentId: string;
+  /** Name of the file in the sandbox. */
+  fileName: string;
+  sha256: string;
+  size: number;
+}
+
+/** One passage reported by the Document Reader, in `details.findings` of a `document_lookup` entry. */
+export interface DocumentFinding {
+  documentId: string;
+  documentName: string;
+  page: number;
+  quote: string;
+  comment: string;
+  quoteCheck: "verified" | "not_found" | "no_quote" | "no_such_page";
+  /** True when the quote was found, by the server, on the cited page. */
+  verified: boolean;
+}
+
+/** What may be uploaded: the file types. Neither size nor number is limited. */
+export interface DocumentLimits {
+  extensions: string[];
+}
+
+export interface DocumentResponse {
+  document: AttachedDocument;
+}
+
+export interface DocumentsResponse {
+  documents: AttachedDocument[];
+}
+
+export interface DocumentPagesResponse {
+  pages: { page: number; text: string }[];
 }
 
 export interface LedgerEntry {

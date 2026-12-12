@@ -6,7 +6,9 @@ import {
   output,
 } from "@angular/core";
 
-import { ConversationMessage } from "../../core/api/dto";
+import { AttachedDocument, ConversationMessage } from "../../core/api/dto";
+import { formatBytes } from "../../core/utils/bytes";
+import { documentExtent, documentIcon } from "../../core/utils/documents";
 import { absoluteTime } from "../../core/utils/time";
 import { CopyButtonComponent } from "../../shared/copy-button.component";
 import { IconComponent } from "../../shared/icon.component";
@@ -25,6 +27,24 @@ import { MarkdownComponent } from "../../shared/markdown.component";
     </div>
     <div class="bubble">
       <sa-markdown [source]="message().content" [escapeHtml]="isUser()" />
+      @if (documents().length > 0) {
+        <ul class="docs" aria-label="Attached documents">
+          @for (doc of documents(); track doc._id) {
+            <li>
+              <button
+                type="button"
+                class="doc-chip"
+                (click)="openDocument.emit(doc._id)"
+                [title]="'Open ' + doc.name + ' and see what the models read of it'"
+              >
+                <sa-icon [name]="icon(doc)" [size]="14" />
+                <span class="doc-name">{{ doc.name }}</span>
+                <span class="doc-meta">{{ meta(doc) }}</span>
+              </button>
+            </li>
+          }
+        </ul>
+      }
       <div class="actions">
         <button
           type="button"
@@ -80,6 +100,46 @@ import { MarkdownComponent } from "../../shared/markdown.component";
         background: var(--sa-accent-soft);
         border-color: transparent;
       }
+      .docs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin: 12px 0 0;
+        padding: 0;
+        list-style: none;
+      }
+      .doc-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        max-width: 100%;
+        padding: 5px 10px;
+        border: 1px solid var(--sa-border);
+        border-radius: var(--sa-radius-md);
+        background: var(--sa-bg-elev);
+        color: var(--sa-text-muted);
+        font-size: var(--sa-fs-sm);
+        transition:
+          border-color var(--sa-transition-fast),
+          color var(--sa-transition-fast);
+      }
+      .doc-chip:hover {
+        border-color: var(--sa-accent);
+        color: var(--sa-text);
+      }
+      .doc-name {
+        max-width: 260px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-weight: 500;
+        color: var(--sa-text);
+      }
+      .doc-meta {
+        font-size: var(--sa-fs-xs);
+        color: var(--sa-text-subtle);
+        white-space: nowrap;
+      }
       .actions {
         position: absolute;
         right: 6px;
@@ -118,7 +178,19 @@ import { MarkdownComponent } from "../../shared/markdown.component";
 })
 export class ChatMessageComponent {
   readonly message = input.required<ConversationMessage>();
+  /** The documents attached with the message. */
+  readonly documents = input<AttachedDocument[]>([]);
   readonly fork = output<void>();
+  /** Asks to show a document, by id. */
+  readonly openDocument = output<string>();
+
+  icon(doc: AttachedDocument): string {
+    return documentIcon(doc.kind);
+  }
+
+  meta(doc: AttachedDocument): string {
+    return `${formatBytes(doc.size)} · ${documentExtent(doc)}`;
+  }
 
   readonly isUser = computed(() => this.message().role === "user");
   readonly absolute = computed(() => absoluteTime(this.message().createdAt));

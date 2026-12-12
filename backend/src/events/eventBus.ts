@@ -19,6 +19,7 @@ export type AgentTool =
   | "numerical"
   | "cy_analyst"
   | "reference_seeker"
+  | "document_reader"
   | "step_verification"
   | "full_verification"
   | "proof_narrator";

@@ -16,5 +16,7 @@ export const ids = {
   entry: () => newId("entry", 8),
   problem: () => newId("prob"),
   file: () => newId("file"),
+  // Short, like entry ids: the models copy it into every document tool call.
+  document: () => newId("doc", 12),
   usage: () => newId("use"),
 };

@@ -24,16 +24,18 @@ router.get(
     if (!file || file.conversationId !== conversationId) {
       throw new NotFoundError(`File ${fileId} not found`);
     }
+    const data = await filesRepo.readData(file);
+    if (!data) throw new NotFoundError(`File ${fileId} is no longer stored`);
 
     const safeName = file.name.replace(/"/g, "");
     res.setHeader("Content-Type", file.mimeType || "application/octet-stream");
-    res.setHeader("Content-Length", String(file.size));
+    res.setHeader("Content-Length", String(data.byteLength));
     res.setHeader("Cache-Control", "private, max-age=3600");
     res.setHeader(
       "Content-Disposition",
       `inline; filename="${safeName}"`,
     );
-    res.status(200).end(file.data);
+    res.status(200).end(data);
   }),
 );
 

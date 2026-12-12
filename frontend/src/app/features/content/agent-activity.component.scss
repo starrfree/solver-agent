@@ -106,6 +106,10 @@
     --agent: var(--sa-type-reference-seeker);
     --agent-soft: color-mix(in srgb, var(--sa-type-reference-seeker) 16%, transparent);
   }
+  &[data-agent="document"] {
+    --agent: var(--sa-type-document-reader);
+    --agent-soft: color-mix(in srgb, var(--sa-type-document-reader) 16%, transparent);
+  }
   &[data-agent="step"] {
     --agent: var(--sa-type-verification);
     --agent-soft: color-mix(in srgb, var(--sa-type-verification) 18%, transparent);
@@ -239,6 +243,38 @@
     box-shadow: 0 0 5px color-mix(in srgb, var(--agent) 60%, transparent);
     animation: full-orbit 2.2s linear infinite;
     transform-origin: 2px 2px;
+  }
+}
+
+/* ─────────── Document reader: a page read line by line ─────────── */
+.anim-document {
+  .sheet {
+    position: absolute;
+    inset: 3px 5px;
+    border-radius: 2px;
+    border: 1.5px solid var(--agent);
+    opacity: 0.75;
+  }
+  .text-line {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    height: 1.5px;
+    border-radius: 1px;
+    background: color-mix(in srgb, var(--agent) 60%, transparent);
+  }
+  .text-line:nth-child(2) { top: 8px; }
+  .text-line:nth-child(3) { top: 12px; }
+  .text-line:nth-child(4) { top: 16px; right: 11px; }
+  .reading {
+    position: absolute;
+    left: 7px;
+    right: 7px;
+    top: 7px;
+    height: 3.5px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--agent) 45%, transparent);
+    animation: document-read 1.8s ease-in-out infinite;
   }
 }
 
@@ -387,6 +423,12 @@
 @keyframes reference-spin {
   0%, 100% { width: 14px; }
   50% { width: 2px; }
+}
+
+@keyframes document-read {
+  0%, 15% { transform: translateY(0); }
+  40%, 55% { transform: translateY(4px); }
+  80%, 100% { transform: translateY(8px); }
 }
 
 @keyframes step-pulse {

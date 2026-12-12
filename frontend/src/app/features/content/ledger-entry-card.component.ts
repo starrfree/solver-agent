@@ -8,6 +8,7 @@ import {
 } from "@angular/core";
 
 import { LedgerEntry } from "../../core/api/dto";
+import { entryDetailsBody } from "../../core/utils/documents";
 import { absoluteTime, shortDuration } from "../../core/utils/time";
 import { IconComponent } from "../../shared/icon.component";
 import { MarkdownComponent } from "../../shared/markdown.component";
@@ -135,7 +136,14 @@ export class LedgerEntryCardComponent {
   readonly hasArtifacts = computed(() => {
     const a = this.entry().artifacts;
     if (!a) return false;
-    return Boolean(a.code || a.stdout || a.stderr || (a.files && a.files.length > 0));
+    return Boolean(
+      a.code ||
+        a.stdout ||
+        a.stderr ||
+        (a.files && a.files.length > 0) ||
+        a.documentAccesses?.length ||
+        a.inputDocuments?.length,
+    );
   });
   readonly artifactCount = computed(() => {
     const a = this.entry().artifacts;
@@ -145,15 +153,12 @@ export class LedgerEntryCardComponent {
     if (a.stdout) n += 1;
     if (a.stderr) n += 1;
     if (a.files) n += a.files.length;
+    n += a.documentAccesses?.length ?? 0;
+    n += a.inputDocuments?.length ?? 0;
     return n;
   });
 
-  readonly detailsBody = computed(() => {
-    const details = this.entry().content.details;
-    if (!details) return "";
-    if (typeof details["body"] === "string") return details["body"];
-    return formatDetails(details);
-  });
+  readonly detailsBody = computed(() => entryDetailsBody(this.entry()));
 
   readonly accentVar = computed(() => {
     switch (this.entry().type) {
@@ -171,6 +176,10 @@ export class LedgerEntryCardComponent {
         return "--sa-type-cy-analyst";
       case "reference_lookup":
         return "--sa-type-reference-seeker";
+      case "document_read":
+        return "--sa-type-document-read";
+      case "document_lookup":
+        return "--sa-type-document-reader";
       case "verification":
         return "--sa-type-verification";
       case "correction":
@@ -208,6 +217,8 @@ function formatTool(tool: string): string {
       return "Calabi-Yau";
     case "reference_seeker":
       return "References";
+    case "document_reader":
+      return "Documents";
     case "step_verification":
       return "Step verifier";
     case "full_verification":
@@ -217,17 +228,4 @@ function formatTool(tool: string): string {
     default:
       return tool;
   }
-}
-
-function formatDetails(details: Record<string, unknown>): string {
-  const lines: string[] = [];
-  for (const [key, value] of Object.entries(details)) {
-    if (value === null || value === undefined) continue;
-    const valStr =
-      typeof value === "string"
-        ? value
-        : "```json\n" + JSON.stringify(value, null, 2) + "\n```";
-    lines.push(`**${key}:** ${valStr}`);
-  }
-  return lines.join("\n\n");
 }

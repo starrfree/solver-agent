@@ -2,8 +2,8 @@
  * Provider-agnostic facade over the LLM client. Each `(reasoningSpeed,
  * reasoningRole)` pair is mapped to its own (provider, model, effort)
  * triple so individual agent stages can be hosted on different vendors —
- * e.g. main solver on Claude Sonnet 4.6 with the fast step-verifier on
- * `gpt-5.6-luna`.
+ * e.g. main solver on Claude Sonnet 5.5 with the fast step-verifier on
+ * `gpt-6.1-terra`.
  *
  * Callers always go through `createResponse` / `runManualAgentLoop` /
  * `runPreviousResponseLoop` exported from this module; they never import
@@ -58,6 +58,7 @@ const PROVIDER_MATRIX: Matrix<LlmProvider> = {
     cy_analyst: "openai",
     proof_narrator: "openai",
     reference_seeker: "openai",
+    document_reader: "openai",
     side_talk: "openai",
   },
   fast: {
@@ -68,34 +69,45 @@ const PROVIDER_MATRIX: Matrix<LlmProvider> = {
     cy_analyst: "openai",
     proof_narrator: "openai",
     reference_seeker: "openai",
+    document_reader: "openai",
     side_talk: "openai",
   },
 };
 
 const MODEL_MATRIX: Matrix<string> = {
   high: {
-    main_solver: "gpt-5.6-sol",
-    full_verification: "gpt-5.6-sol",
-    step_verification: "gpt-5.6-sol",
-    computation: "gpt-5.6-sol",
-    cy_analyst: "gpt-5.6-sol",
-    proof_narrator: "gpt-5.6-sol",
-    reference_seeker: "gpt-6-sol",
-    side_talk: "gpt-6-sol",
+    // Flagship after the GPT-5 API shutdown (2026-12-11).
+    main_solver: "gpt-6.3-astra",
+    full_verification: "gpt-6.3-astra",
+    step_verification: "gpt-6.3-astra",
+    computation: "gpt-6.3-astra",
+    cy_analyst: "gpt-6.3-astra",
+    proof_narrator: "gpt-6.3-astra",
+    reference_seeker: "gpt-6.3-astra",
+    document_reader: "gpt-6.3-astra",
+    side_talk: "gpt-6.3-astra",
   },
   fast: {
-    main_solver: "gpt-6-luna",
-    full_verification: "gpt-6-luna",
-    step_verification: "gpt-6-luna",
-    computation: "gpt-6-luna",
-    cy_analyst: "gpt-6-luna",
-    proof_narrator: "gpt-6-sol",
-    reference_seeker: "gpt-6-sol",
-    side_talk: "gpt-6-sol",
+    // Terra for the solve path (still strong enough for math); Luna for the
+    // short, high-turn tool loops.
+    main_solver: "gpt-6.1-terra",
+    full_verification: "gpt-6.1-terra",
+    step_verification: "gpt-6.1-terra",
+    computation: "gpt-6.1-terra",
+    cy_analyst: "gpt-6.1-terra",
+    proof_narrator: "gpt-6-luna",
+    reference_seeker: "gpt-6.1-terra",
+    document_reader: "gpt-6-luna",
+    side_talk: "gpt-6-luna",
   },
 };
 
 /*// ======================= CLAUDE ==========================================
+// The Reference Seeker and side-talk use Anthropic's hosted web_search and
+// web_fetch (claudeClient.ts). Only the Document Reader stays on OpenAI.
+// `high` is Claude Fable 5.2, which refuses a request whose history differs
+// from what its thinking blocks were produced against; see "History
+// fidelity" in `claudeClient.ts`.
 
 const PROVIDER_MATRIX: Matrix<LlmProvider> = {
   high: {
@@ -105,8 +117,9 @@ const PROVIDER_MATRIX: Matrix<LlmProvider> = {
     computation: "claude",
     cy_analyst: "claude",
     proof_narrator: "claude",
-    reference_seeker: "openai",
-    side_talk: "openai",
+    reference_seeker: "claude",
+    document_reader: "openai",
+    side_talk: "claude",
   },
   fast: {
     main_solver: "claude",
@@ -115,21 +128,23 @@ const PROVIDER_MATRIX: Matrix<LlmProvider> = {
     computation: "claude",
     cy_analyst: "claude",
     proof_narrator: "claude",
-    reference_seeker: "openai",
-    side_talk: "openai",
+    reference_seeker: "claude",
+    document_reader: "openai",
+    side_talk: "claude",
   },
 };
 
 const MODEL_MATRIX: Matrix<string> = {
   high: {
-    main_solver: "claude-opus-5-5",
-    full_verification: "claude-opus-5-5",
-    step_verification: "claude-opus-5-5",
-    computation: "claude-opus-5-5",
-    cy_analyst: "claude-opus-5-5",
-    proof_narrator: "claude-sonnet-5-5",
-    reference_seeker: "gpt-6-sol",
-    side_talk: "gpt-6-sol",
+    main_solver: "claude-fable-5-2",
+    full_verification: "claude-fable-5-2",
+    step_verification: "claude-fable-5-2",
+    computation: "claude-fable-5-2",
+    cy_analyst: "claude-fable-5-2",
+    proof_narrator: "claude-fable-5-2",
+    reference_seeker: "claude-fable-5-2",
+    document_reader: "gpt-6.3-astra",
+    side_talk: "claude-fable-5-2",
   },
   fast: {
     main_solver: "claude-sonnet-5-5",
@@ -138,8 +153,9 @@ const MODEL_MATRIX: Matrix<string> = {
     computation: "claude-sonnet-5-5",
     cy_analyst: "claude-sonnet-5-5",
     proof_narrator: "claude-sonnet-5-5",
-    reference_seeker: "gpt-6-sol",
-    side_talk: "gpt-6-sol",
+    reference_seeker: "claude-sonnet-5-5",
+    document_reader: "gpt-6-luna",
+    side_talk: "claude-sonnet-5-5",
   },
 };
 */
@@ -155,6 +171,7 @@ const PROVIDER_MATRIX: Matrix<LlmProvider> = {
     cy_analyst: "gemini",
     proof_narrator: "gemini",
     reference_seeker: "openai",
+    document_reader: "openai",
     side_talk: "openai",
   },
   fast: {
@@ -165,20 +182,24 @@ const PROVIDER_MATRIX: Matrix<LlmProvider> = {
     cy_analyst: "gemini",
     proof_narrator: "gemini",
     reference_seeker: "openai",
+    document_reader: "openai",
     side_talk: "openai",
   },
 };
 
 const MODEL_MATRIX: Matrix<string> = {
   high: {
+    // Pro for planning / full verification / CY; Flash for the hot path
+    // (steps, code, narration). OpenAI still owns hosted web search.
     main_solver: "gemini-3.1-pro-preview",
     full_verification: "gemini-3.1-pro-preview",
     step_verification: "gemini-3.8-flash",
     computation: "gemini-3.8-flash",
     cy_analyst: "gemini-3.1-pro-preview",
     proof_narrator: "gemini-3.8-flash",
-    reference_seeker: "gpt-6-sol",
-    side_talk: "gpt-6-sol",
+    reference_seeker: "gpt-6.3-astra",
+    document_reader: "gpt-6.3-astra",
+    side_talk: "gpt-6.3-astra",
   },
   fast: {
     main_solver: "gemini-3.8-flash",
@@ -187,8 +208,9 @@ const MODEL_MATRIX: Matrix<string> = {
     computation: "gemini-3.8-flash",
     cy_analyst: "gemini-3.8-flash",
     proof_narrator: "gemini-3.8-flash",
-    reference_seeker: "gpt-6-sol",
-    side_talk: "gpt-6-sol",
+    reference_seeker: "gpt-6.1-terra",
+    document_reader: "gpt-6-luna",
+    side_talk: "gpt-6-luna",
   },
 };
 */
@@ -204,6 +226,7 @@ const PROVIDER_MATRIX: Matrix<LlmProvider> = {
     cy_analyst: "huggingface",
     proof_narrator: "huggingface",
     reference_seeker: "openai",
+    document_reader: "openai",
     side_talk: "openai",
   },
   fast: {
@@ -214,6 +237,7 @@ const PROVIDER_MATRIX: Matrix<LlmProvider> = {
     cy_analyst: "huggingface",
     proof_narrator: "huggingface",
     reference_seeker: "openai",
+    document_reader: "openai",
     side_talk: "openai",
   },
 };
@@ -226,8 +250,9 @@ const MODEL_MATRIX: Matrix<string> = {
     computation: "deepseek-ai/DeepSeek-V4-Flash-0731:together",
     cy_analyst: "deepseek-ai/DeepSeek-V4-Pro-0813:together",
     proof_narrator: "deepseek-ai/DeepSeek-V4-Flash-0731:together",
-    reference_seeker: "gpt-6-sol",
-    side_talk: "gpt-6-sol",
+    reference_seeker: "gpt-6.3-astra",
+    document_reader: "gpt-6.3-astra",
+    side_talk: "gpt-6.3-astra",
   },
   fast: {
     main_solver: "deepseek-ai/DeepSeek-V4-Pro-0813:together",
@@ -236,11 +261,65 @@ const MODEL_MATRIX: Matrix<string> = {
     computation: "deepseek-ai/DeepSeek-V4-Flash-0731:together",
     cy_analyst: "deepseek-ai/DeepSeek-V4-Pro-0813:together",
     proof_narrator: "deepseek-ai/DeepSeek-V4-Flash-0731:together",
-    reference_seeker: "gpt-6-sol",
-    side_talk: "gpt-6-sol",
+    reference_seeker: "gpt-6.1-terra",
+    document_reader: "gpt-6-luna",
+    side_talk: "gpt-6-luna",
   },
 };
 */
+
+/*// ======================= MIX Claude (high) OpenAI (fast) =============================
+
+const PROVIDER_MATRIX: Matrix<LlmProvider> = {
+  high: {
+    main_solver: "claude",
+    full_verification: "claude",
+    step_verification: "claude",
+    computation: "claude",
+    cy_analyst: "claude",
+    proof_narrator: "claude",
+    reference_seeker: "openai",
+    document_reader: "openai",
+    side_talk: "openai",
+  },
+  fast: {
+    main_solver: "openai",
+    full_verification: "openai",
+    step_verification: "openai",
+    computation: "openai",
+    cy_analyst: "openai",
+    proof_narrator: "openai",
+    reference_seeker: "openai",
+    document_reader: "openai",
+    side_talk: "openai",
+  },
+};
+
+const MODEL_MATRIX: Matrix<string> = {
+  high: {
+    main_solver: "claude-fable-5-2",
+    full_verification: "claude-fable-5-2",
+    step_verification: "claude-fable-5-2",
+    computation: "claude-fable-5-2",
+    cy_analyst: "claude-fable-5-2",
+    proof_narrator: "claude-fable-5-2",
+    reference_seeker: "gpt-6.3-astra",
+    document_reader: "gpt-6.3-astra",
+    side_talk: "gpt-6.3-astra",
+  },
+  fast: {
+    main_solver: "gpt-6.1-terra",
+    full_verification: "gpt-6.1-terra",
+    step_verification: "gpt-6.1-terra",
+    computation: "gpt-6.1-terra",
+    cy_analyst: "gpt-6.1-terra",
+    proof_narrator: "gpt-6-luna",
+    reference_seeker: "gpt-6.1-terra",
+    document_reader: "gpt-6-luna",
+    side_talk: "gpt-6-luna",
+  },
+};*/
+
 
 const EFFORT_MATRIX: Matrix<ReasoningEffort> = {
   high: {
@@ -250,6 +329,7 @@ const EFFORT_MATRIX: Matrix<ReasoningEffort> = {
     computation: "high",
     cy_analyst: "high",
     reference_seeker: "medium",
+    document_reader: "medium",
     proof_narrator: "medium",
     side_talk: "high",
   },
@@ -260,6 +340,7 @@ const EFFORT_MATRIX: Matrix<ReasoningEffort> = {
     computation: "high",
     cy_analyst: "high",
     reference_seeker: "medium",
+    document_reader: "medium",
     proof_narrator: "medium",
     side_talk: "high",
   },
@@ -391,7 +472,8 @@ export async function runManualAgentLoop(
       if (
         item.type === "reasoning" ||
         item.type === "function_call" ||
-        item.type === "message"
+        item.type === "message" ||
+        item.type === "web_search_call"
       ) {
         input.push(item as ResponseInputItem);
       }

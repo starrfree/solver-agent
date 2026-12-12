@@ -7,6 +7,7 @@
  * and testable against fixtures.
  */
 import type {
+  DocumentKind,
   LedgerEntryStatus,
   LedgerEntryTool,
   LedgerEntryType,
@@ -57,6 +58,94 @@ export interface ExportPrompt {
   createdAt: string;
   /** Raw user text (Markdown with math). */
   content: string;
+  /** Documents attached with this prompt. */
+  documents?: ExportDocumentRef[];
+}
+
+/** A mention of an attached document: enough to name it and link to it. */
+export interface ExportDocumentRef {
+  id: string;
+  name: string;
+}
+
+/** One page image a model was given, kept in the bundle. */
+export interface ExportPageImage {
+  page: number;
+  /** Path inside the bundle, e.g. `documents/doc_x/page-0003.png`. */
+  path: string;
+  mimeType: string;
+  /** SHA-256 of the image bytes: the `contentSha256` of the accesses that delivered it. */
+  sha256: string;
+}
+
+/** A document attached to the conversation, with what the models were given of it. */
+export interface ExportAttachedDocument {
+  id: string;
+  name: string;
+  kind: DocumentKind;
+  mimeType: string;
+  /** Size of the original file, in bytes. */
+  size: number;
+  /** SHA-256 of the original file. */
+  sha256: string;
+  pageCount: number;
+  textChars: number;
+  hasTextLayer: boolean;
+  /** What converted the file into text, with its version. */
+  extractor: string;
+  attachedAt: string;
+  /** The follow-up entry it came with; absent when it came with the problem. */
+  attachedEntryId?: string;
+  /** Path of the original file inside the bundle; absent if it was not found in storage. */
+  originalPath?: string;
+  /** Path of the canonical text, page by page, inside the bundle. */
+  pagesPath?: string;
+  /** The page images given to models (not every page of the document). */
+  pageImages: ExportPageImage[];
+  /** Pages given to a model in full, as text or as a picture. */
+  fullPages: number[];
+  /** Pages of which a model was only given search excerpts. */
+  excerptPages: number[];
+  /** Ids of the entries whose code was given the file. */
+  mountedBy: string[];
+}
+
+/** One time an agent was given content of a document. */
+export interface ExportDocumentAccess {
+  documentId: string;
+  documentName: string;
+  kind: "text" | "page_image" | "search";
+  fromPage?: number;
+  toPage?: number;
+  query?: string;
+  pages?: number[];
+  /** Hash of exactly what was given. */
+  contentSha256: string;
+  agent: LedgerEntryTool;
+  /** For a page image kept in the bundle: its path. */
+  imagePath?: string;
+}
+
+/** A file placed in the sandbox for an entry's code. */
+export interface ExportInputDocument {
+  documentId: string;
+  documentName: string;
+  /** Name of the file in the sandbox. */
+  fileName: string;
+  sha256: string;
+  size: number;
+}
+
+/** A passage reported by the Document Reader, with the check of its quote. */
+export interface ExportDocumentFinding {
+  documentId: string;
+  documentName: string;
+  page: number;
+  quote: string;
+  comment: string;
+  /** `verified`, `not_found`, `no_quote` or `no_such_page`. */
+  quoteCheck: string;
+  verified: boolean;
 }
 
 export interface ExportMessage {
@@ -67,6 +156,8 @@ export interface ExportMessage {
   content: string;
   /** Ledger entry ids this message refers to (e.g. the final answer). */
   relatedEntries: string[];
+  /** Documents attached with this message. */
+  documents?: ExportDocumentRef[];
 }
 
 export interface ExportFile {
@@ -132,6 +223,20 @@ export interface ExportEntry {
   computation?: ExportComputation;
   verification?: ExportVerification;
   finalAnswer?: string;
+  /** What the entry's agent was given from the attached documents. */
+  documentAccesses?: ExportDocumentAccess[];
+  /** Attached files placed in the sandbox for the entry's code. */
+  inputDocuments?: ExportInputDocument[];
+  /** Passages reported by the Document Reader (`document_lookup` entries). */
+  documentFindings?: ExportDocumentFinding[];
+  /** Whether the Document Reader said the documents hold what was asked for. */
+  documentFound?: boolean;
+  /** Why the solver read the pages (`document_read` entries). */
+  documentPurpose?: string;
+  /** True when the work the pages were read for did not complete. */
+  documentReadUnfinished?: boolean;
+  /** Documents that came with a follow-up (`problem_followup` entries). */
+  attachedDocuments?: ExportDocumentRef[];
   /** Any `content.details` keys not covered by the fields above. */
   extraDetails?: Record<string, unknown>;
 }
@@ -139,6 +244,8 @@ export interface ExportEntry {
 export interface ExportDocument {
   header: ExportHeader;
   prompts: ExportPrompt[];
+  /** The attached documents, in the order they were attached. */
+  documents: ExportAttachedDocument[];
   entries: ExportEntry[];
   systemPrompts: ExportPromptRef[];
   /**

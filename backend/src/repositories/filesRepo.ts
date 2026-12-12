@@ -1,9 +1,14 @@
-import { Binary } from "mongodb";
-
 import { collections } from "../db/mongo";
 import { GeneratedFile } from "../db/types";
+import { blobKeys, blobStore, deleteBlobsWithPrefix } from "../storage";
 import { NotFoundError } from "../util/errors";
 import { ids } from "../util/ids";
+
+/**
+ * The files computations produce. MongoDB holds one record per file, in
+ * `generatedFiles`; the bytes are in the file store (`storage/`), under
+ * `generated/<conversationId>/<file id>`.
+ */
 
 export interface CreateGeneratedFileInput {
   ledgerId: string;
@@ -16,21 +21,14 @@ export interface CreateGeneratedFileInput {
 }
 
 /**
- * Mongo's driver returns BSON Binary on read; we want a plain Node Buffer
- * everywhere outside the repository.
+ * Records are read without `data`: the field where the bytes were kept
+ * before they moved to the file store, still present in a database whose
+ * files have not been moved yet (`debug/migrateFilesToStore.ts`).
  */
-function toBuffer(value: Buffer | Binary | unknown): Buffer {
-  if (Buffer.isBuffer(value)) return value;
-  if (value instanceof Binary) return Buffer.from(value.buffer);
-  if (value && typeof value === "object" && "buffer" in (value as Binary)) {
-    return Buffer.from((value as Binary).buffer);
-  }
-  return Buffer.alloc(0);
-}
+const RECORD_ONLY = { projection: { data: 0 } } as const;
 
-function normalize(file: GeneratedFile): GeneratedFile {
-  return { ...file, data: toBuffer(file.data) };
-}
+const keyOf = (file: Pick<GeneratedFile, "_id" | "conversationId">): string =>
+  blobKeys.generatedFile(file.conversationId, file._id);
 
 export const filesRepo = {
   async create(input: CreateGeneratedFileInput): Promise<GeneratedFile> {
@@ -42,16 +40,22 @@ export const filesRepo = {
       name: input.name,
       mimeType: input.mimeType,
       size: input.size,
-      data: input.data,
       createdAt: new Date(),
     };
-    await collections.generatedFiles().insertOne(doc);
+    // The bytes first: a record always has its file.
+    const store = blobStore();
+    await store.put(keyOf(doc), input.data, input.mimeType || undefined);
+    try {
+      await collections.generatedFiles().insertOne(doc);
+    } catch (err) {
+      await store.delete(keyOf(doc)).catch(() => undefined);
+      throw err;
+    }
     return doc;
   },
 
   async findById(id: string): Promise<GeneratedFile | null> {
-    const doc = await collections.generatedFiles().findOne({ _id: id });
-    return doc ? normalize(doc) : null;
+    return collections.generatedFiles().findOne({ _id: id }, RECORD_ONLY);
   },
 
   async requireById(id: string): Promise<GeneratedFile> {
@@ -61,27 +65,62 @@ export const filesRepo = {
   },
 
   async findByEntry(entryId: string): Promise<GeneratedFile[]> {
-    const docs = await collections
+    return collections
       .generatedFiles()
-      .find({ entryId })
+      .find({ entryId }, RECORD_ONLY)
       .sort({ createdAt: 1 })
       .toArray();
-    return docs.map(normalize);
   },
 
   async findByLedger(ledgerId: string): Promise<GeneratedFile[]> {
-    const docs = await collections
+    return collections
       .generatedFiles()
-      .find({ ledgerId })
+      .find({ ledgerId }, RECORD_ONLY)
       .sort({ createdAt: 1 })
       .toArray();
-    return docs.map(normalize);
   },
 
+  /** The bytes of a file, or `null` when they are not in the file store. */
+  async readData(file: Pick<GeneratedFile, "_id" | "conversationId">): Promise<Buffer | null> {
+    return blobStore().get(keyOf(file));
+  },
+
+  /**
+   * Copies files into another conversation, for a fork: same bytes, a record
+   * of their own.
+   * @returns the id of the copy of each file that was copied. A file whose
+   *   bytes are not stored is left out.
+   */
+  async copyToConversation(
+    files: GeneratedFile[],
+    target: { ledgerId: string; conversationId: string; entryId: string; createdAt: Date },
+  ): Promise<Map<string, string>> {
+    const store = blobStore();
+    const copies: GeneratedFile[] = [];
+    const copyOf = new Map<string, string>();
+    for (const file of files) {
+      const copy: GeneratedFile = {
+        _id: ids.file(),
+        ledgerId: target.ledgerId,
+        conversationId: target.conversationId,
+        entryId: target.entryId,
+        name: file.name,
+        mimeType: file.mimeType,
+        size: file.size,
+        createdAt: target.createdAt,
+      };
+      if (!(await store.copy(keyOf(file), keyOf(copy)))) continue;
+      copies.push(copy);
+      copyOf.set(file._id, copy._id);
+    }
+    if (copies.length > 0) await collections.generatedFiles().insertMany(copies);
+    return copyOf;
+  },
+
+  /** Deletes the files of a conversation: the bytes, then the records. */
   async deleteByConversation(conversationId: string): Promise<number> {
-    const result = await collections
-      .generatedFiles()
-      .deleteMany({ conversationId });
+    await deleteBlobsWithPrefix(blobStore(), blobKeys.generated(conversationId));
+    const result = await collections.generatedFiles().deleteMany({ conversationId });
     return result.deletedCount ?? 0;
   },
 };
